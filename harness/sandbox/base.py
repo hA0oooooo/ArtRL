@@ -158,14 +158,18 @@ def _getenv(*names: str, default: str = "") -> str:
 def make_sandbox(image: str, **kwargs) -> Sandbox:
     """Factory: build the sandbox backend selected by ``TT_SANDBOX_BACKEND``.
 
-    Only ``daytona`` -> ``DaytonaSandbox`` is bundled; the factory is the seam for
+    Daytona is the default. ROCK uses an isolated Docker host. This is the seam for
     adding another provider as a new ``sandbox`` backend. The backend is imported
     lazily so a missing optional SDK (``daytona``) only errors when it is selected.
     """
     backend = _getenv("TT_SANDBOX_BACKEND", default="daytona").lower()
+    if backend == "rock":
+        from harness.sandbox.rock import RockSandbox
+
+        return RockSandbox(image, **kwargs)
     if backend != "daytona":
         raise ValueError(
-            f"unknown sandbox backend {backend!r}; only 'daytona' is bundled"
+            f"unknown sandbox backend {backend!r}; expected 'daytona' or 'rock'"
         )
     from harness.sandbox.daytona import DaytonaSandbox
 

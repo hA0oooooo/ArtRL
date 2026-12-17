@@ -43,17 +43,22 @@ test "${SWE_EVAL_GEN_DP:-0}" -eq 1
 # shellcheck source=unit_name.sh
 . "$HERE/unit_name.sh"
 # A rewriter on a subscription sign-in needs no API key file (unit_name.sh).
-if [ "${SWE_RETUNE_AGENT:-codex}" != claude ] && [ -n "${EVOLVE_CODEX_ACCOUNT_HOME:-}" ]; then
+if [ "${SWE_EVOLUTION_SIGNALS:-1}" = 1 ] && [ "${SWE_RETUNE_AGENT:-codex}" != claude ] && [ -n "${EVOLVE_CODEX_ACCOUNT_HOME:-}" ]; then
     test -s "$EVOLVE_CODEX_ACCOUNT_HOME/auth.json" \
         || { echo "no auth.json in EVOLVE_CODEX_ACCOUNT_HOME=$EVOLVE_CODEX_ACCOUNT_HOME (run codex login)" >&2; exit 2; }
 fi
-if art_rl_rewriter_needs_synth; then
-    test -s "${SYNTH_ENV_FILE:?set SYNTH_ENV_FILE in the run config}"
+if [ "${SWE_EVOLUTION_SIGNALS:-1}" = 1 ] && art_rl_rewriter_needs_synth; then
+    test -s "${SYNTH_KEY_FILE:-${SYNTH_ENV_FILE:?set the rewriter credential file}}"
 fi
 test -x "$TRL_BASE/bin/codex"
 test -x "$TRL_BASE/bin/jq"
-[ -f "$HOME/.config/daytona/env" ] && . "$HOME/.config/daytona/env"
-: "${DAYTONA_API_KEY:?set DAYTONA_API_KEY or configure ~/.config/daytona/env}"
+if [ "${TT_SANDBOX_BACKEND:-daytona}" = rock ]; then
+    : "${TT_ROCK_DOCKER_HOST:?set the private ROCK Docker socket}"
+    test -S "${TT_ROCK_DOCKER_HOST#unix://}" || { echo "ROCK socket unavailable" >&2; exit 2; }
+else
+    [ -f "$HOME/.config/daytona/env" ] && . "$HOME/.config/daytona/env"
+    : "${DAYTONA_API_KEY:?set DAYTONA_API_KEY or configure ~/.config/daytona/env}"
+fi
 EVO=$TRL_TT/evolve
 UNIT_SUFFIX=$(art_rl_unit_suffix "$TRL_BASE")
 TRAIN_UNIT=train-$UNIT_SUFFIX
@@ -76,6 +81,7 @@ running() {  # unit name
     fi
 }
 stop_loop() {
+    [ "${SWE_EVOLUTION_SIGNALS:-1}" = 1 ] || return 0
     if [ "$SYSTEMD" = 1 ]; then
         systemctl --user stop "$EVOLVE_UNIT"
         return
@@ -105,8 +111,19 @@ if [ "$MODE" = --dry-run ]; then
 fi
 [ -d "$TRL_TT/backbone/torchtitan/core/torchtitan" ] \
     || { echo "missing core TorchTitan at $TRL_TT/backbone/torchtitan/core/torchtitan" >&2; exit 2; }
-bash "$EVO/restart_evolve.sh" "${EVOLVE_WORKERS:-2}" 120
-running "$EVOLVE_UNIT"
+if [ "${SWE_EVOLUTION_SIGNALS:-1}" = 1 ]; then
+    bash "$EVO/restart_evolve.sh" "${EVOLVE_WORKERS:-2}" 120
+    running "$EVOLVE_UNIT"
+fi
+# A batch worker owns both children. Keep the entrypoint alive until the trainer
+# exits, propagate its status and close the editor even on a scheduler signal.
+if [ "${ART_FOREGROUND:-0}" = 1 ]; then
+    trap stop_loop EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    bash "$HERE/launch_9b.sh"
+    exit 0
+fi
 # Expand positional arguments in the service shell, not in this launcher.
 # shellcheck disable=SC2016
 if [ "$SYSTEMD" = 1 ]; then
@@ -118,7 +135,11 @@ if [ "$SYSTEMD" = 1 ]; then
     fi
 else
     # The environment a user unit would start from, not this shell's.
-    setsid env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
+    launcher=(setsid)
+    if ! command -v setsid >/dev/null; then
+        launcher=(python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
+    fi
+    "${launcher[@]}" env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
         LANG="${LANG:-C.UTF-8}" ART_RL_NO_SYSTEMD="${ART_RL_NO_SYSTEMD:-0}" \
         bash -c 'cd "$4"; set -a; . "$1"; . "$2"; set +a; exec bash "$3"' \
         -- "$HERE/rltrain.env" "$CONFIG" "$HERE/launch_9b.sh" "$TRL_TT" \
@@ -139,5 +160,6 @@ fi
 if [ "$SYSTEMD" = 1 ]; then
     echo "started $TRAIN_UNIT and $EVOLVE_UNIT"
 else
-    echo "started trainer pid $(cat "$TRAIN_PID") and loop pid $(cat "$LOOP_PID") (detached)"
+    echo "started trainer pid $(cat "$TRAIN_PID") (detached)"
+    if [ "${SWE_EVOLUTION_SIGNALS:-1}" = 1 ]; then echo "loop pid $(cat "$LOOP_PID")"; fi
 fi

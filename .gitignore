@@ -73,3 +73,26 @@ CLAUDE_CONTEXT/
 
 # Hand-written run failure reports stay local
 tmax/runbook/error-reports/
+
+# Local Nebula configuration, environments and generated run profiles
+.env.*
+!.env.example
+.venv/
+.pytest_cache/
+tmax/runbook/profiles/nebula-*.env
+# Private runtime inputs and Nebula CLI scratch files
+*.read.json
+*.pem
+*.key
+*.properties
+**/loop.env
+*.run.env
+*.private.env
+*.safetensors
+*.distcp
+.ossutilconfig
+.ossutil_checkpoint/
+**/.codex/auth.json
+xdl_config_*.json*
+/nebula/private/
+/nebula/stage/

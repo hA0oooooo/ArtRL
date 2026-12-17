@@ -97,11 +97,16 @@ fi
 
 # Credentials come from outside the repo. On our box this file exports
 # DAYTONA_API_KEY (and DAYTONA_API_URL / DAYTONA_TARGET if you use them).
-[ -f "$HOME/.config/daytona/env" ] && . "$HOME/.config/daytona/env"
-if [ -z "${DAYTONA_API_KEY:-}" ]; then
-    echo "[launch] DAYTONA_API_KEY is not set. Every rollout needs a sandbox;" >&2
-    echo "[launch] without it the run boots and then fails every single one." >&2
-    exit 2
+if [ "${TT_SANDBOX_BACKEND:-daytona}" = rock ]; then
+    : "${TT_ROCK_DOCKER_HOST:?set the private ROCK Docker socket}"
+    test -S "${TT_ROCK_DOCKER_HOST#unix://}" || { echo "ROCK socket unavailable" >&2; exit 2; }
+else
+    [ -f "$HOME/.config/daytona/env" ] && . "$HOME/.config/daytona/env"
+    if [ -z "${DAYTONA_API_KEY:-}" ]; then
+        echo "[launch] DAYTONA_API_KEY is not set. Every rollout needs a sandbox;" >&2
+        echo "[launch] without it the run boots and then fails every single one." >&2
+        exit 2
+    fi
 fi
 
 . "$TRL_VENV/bin/activate"
@@ -119,7 +124,7 @@ _cuda_ok() {  # dir: its nvcc and its cudart headers are one major.minor
     [ -n "$nvcc" ] && [ -n "$hdr" ] && [ "$nvcc" = "$((hdr / 1000)).$((hdr % 1000 / 10))" ]
 }
 if [ -z "${CUDA_HOME:-}" ]; then
-    _venv_cuda=$(ls -d "$TRL_VENV"/lib/python3*/site-packages/nvidia/cu13 2>/dev/null | head -1)
+    _venv_cuda=$(ls -d "$TRL_VENV"/lib/python3*/site-packages/nvidia/cu13 2>/dev/null | head -1 || true)
     if [ -n "$_venv_cuda" ] && _cuda_ok "$_venv_cuda"; then
         export CUDA_HOME=$_venv_cuda
     else
@@ -294,8 +299,12 @@ fi
 # launch.json says what this run was given; inputs/mix.jsonl IS what it read
 # (the same inode as the served version, so a later publish cannot change it);
 # runs/latest points here; experiment.json is written once per root.
-TT_COMMIT=$(git -C "$TRL_TT" rev-parse --short HEAD)
-if [ -n "$(git -C "$TRL_TT" status --porcelain --untracked-files=no)" ]; then
+if [ -s "$TRL_TT/source.sha256" ] && [ ! -e "$TRL_TT/.git" ]; then
+    TT_COMMIT="package-$(cat "$TRL_TT/source.sha256")"
+else
+    TT_COMMIT=$(git -C "$TRL_TT" rev-parse --short HEAD)
+fi
+if [[ "$TT_COMMIT" != package-* ]] && [ -n "$(git -C "$TRL_TT" status --porcelain --untracked-files=no)" ]; then
     # A commit that does not describe the files is worse than none: say so,
     # and keep the difference itself. "-dirty" alone says the run cannot be
     # reproduced from the commit; launch.diff is what makes it reproducible.

@@ -83,15 +83,17 @@ fi
 # Snapshot env for both systemd EnvironmentFile and detached session relaunch.
 umask 077
 env | python3 -c '
-import sys
+import os, sys
 keep = ("PATH", "HOME", "LANG", "LC_", "SYNTH_", "TRL_", "PYTHONPATH", "SWE_", "TMAX_",
-        "TT_DAYTONA_", "DAYTONA_", "OPENAI_", "CODEX_", "EVOLVE_", "ANTHROPIC_", "TOOL_",
+        "TT_SANDBOX_BACKEND", "TT_ROCK_", "TT_DAYTONA_", "DAYTONA_", "OPENAI_", "CODEX_", "EVOLVE_", "ANTHROPIC_", "TOOL_",
         "http_proxy", "https_proxy", "no_proxy", "all_proxy",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY")
 for line in sys.stdin.read().split("\n"):
     if "=" not in line:
         continue
     k, v = line.split("=", 1)
+    if k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY") and os.getenv("SYNTH_KEY_FILE"):
+        continue
     if not k.startswith(keep) or not k.replace("_", "a").isalnum():
         continue
     v = v.replace("\\", "\\\\").replace("\"", "\\\"")

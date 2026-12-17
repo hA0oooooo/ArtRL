@@ -8,7 +8,7 @@
 # plus 8 hex digits of its resolved path, so roots sharing a basename never collide.
 art_rl_unit_suffix() {
     local root
-    root=$(realpath -m "$1")
+    root=$(realpath -m "$1" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1")
     printf '%s-%s' "$(basename "$root")" "$(printf '%s' "$root" | sha256sum | cut -c1-8)"
 }
 

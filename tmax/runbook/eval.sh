@@ -84,14 +84,19 @@ if [ -e "$EVAL_OUT" ] && [ -n "$(ls -A "$EVAL_OUT" 2>/dev/null)" ]; then
 fi
 
 # Credentials come from outside the repo: the environment, or a file you name.
-if [ -n "$DAYTONA_ENV_FILE" ]; then
-    [ -f "$DAYTONA_ENV_FILE" ] || die "DAYTONA_ENV_FILE=$DAYTONA_ENV_FILE does not exist"
-    set -a
-    # shellcheck disable=SC1090
-    . "$DAYTONA_ENV_FILE"
-    set +a
+if [ "${TT_SANDBOX_BACKEND:-daytona}" = rock ]; then
+    : "${TT_ROCK_DOCKER_HOST:?set the private ROCK Docker socket}"
+    test -S "${TT_ROCK_DOCKER_HOST#unix://}" || { echo "ROCK socket unavailable" >&2; exit 2; }
+else
+    if [ -n "$DAYTONA_ENV_FILE" ]; then
+        [ -f "$DAYTONA_ENV_FILE" ] || die "DAYTONA_ENV_FILE=$DAYTONA_ENV_FILE does not exist"
+        set -a
+        # shellcheck disable=SC1090
+        . "$DAYTONA_ENV_FILE"
+        set +a
+    fi
+    [ -n "${DAYTONA_API_KEY:-}" ] || die "DAYTONA_API_KEY is not set (export it, or pass --daytona-env FILE)"
 fi
-[ -n "${DAYTONA_API_KEY:-}" ] || die "DAYTONA_API_KEY is not set (export it, or pass --daytona-env FILE)"
 
 # ---- the eval set and its sampling (the inline-validation values) -------------
 export SWE_TB2_DATA SWE_TB2_CKPT
@@ -181,7 +186,7 @@ settings() {
              RL_GPUS SWE_DP_SHARD SWE_GEN_DP SWE_NUM_GENERATORS TRL_TT TRL_RUN_DIR WANDB_MODE; do
         printf '  %-28s %s\n' "$v" "${!v-}"
     done
-    echo "  DAYTONA_API_KEY              (set)"
+    echo "  sandbox                      ${TT_SANDBOX_BACKEND:-daytona}"
     printf 'command:'; printf ' %q' "${CMD[@]}"; echo
 }
 

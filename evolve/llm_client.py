@@ -43,6 +43,10 @@ ENV_FILE = pathlib.Path(
 
 
 def _api_key() -> str:
+    if os.getenv("SYNTH_KEY_FILE"):
+        (key,) = (line.strip() for line in pathlib.Path(os.environ["SYNTH_KEY_FILE"]).read_text().splitlines()
+                  if line.strip() and not line.lstrip().startswith("#"))
+        return key
     key = os.environ.get("OPENAI_API_KEY")
     if key:
         return key.strip()
@@ -109,6 +113,31 @@ def _client():
     return _CLIENT
 
 
+def _responses(payload):
+    """Keep the existing usage/finish contract on Responses-only gateways."""
+    with _client().responses.stream(
+        model=payload["model"], input=payload["messages"], store=False,
+        reasoning={"effort": payload["reasoning_effort"]},
+        max_output_tokens=payload["max_completion_tokens"],
+    ) as stream:
+        result = stream.get_final_response()
+    if result.status not in ("completed", "incomplete"):
+        raise RuntimeError(f"Responses request failed: {result.status}")
+    truncated = result.status == "incomplete"
+    if truncated and getattr(result.incomplete_details, "reason", None) != "max_output_tokens":
+        raise RuntimeError("Responses request incomplete")
+    u = result.usage
+    return {
+        "model": result.model,
+        "choices": [{"message": {"content": result.output_text},
+                     "finish_reason": "length" if truncated else "stop"}],
+        "usage": {"prompt_tokens": u.input_tokens, "completion_tokens": u.output_tokens,
+                  "prompt_tokens_details": {"cached_tokens": u.input_tokens_details.cached_tokens},
+                  "completion_tokens_details": {"reasoning_tokens": u.output_tokens_details.reasoning_tokens}}
+        if u else {},
+    }
+
+
 def chat_response(
     messages: list[dict],
     max_tokens: int = 12000,
@@ -131,7 +160,10 @@ def chat_response(
     last = ""
     for attempt in range(retries):
         try:
-            body = _client().chat.completions.create(**payload).model_dump()
+            if os.getenv("SYNTH_WIRE_API") == "responses":
+                body = _responses(payload)
+            else:
+                body = _client().chat.completions.create(**payload).model_dump()
             if body.get("model"):
                 BILLED_MODELS.add(body["model"])
             u = body.get("usage") or {}

@@ -748,7 +748,7 @@ def session(
         "kind": kind,
         "agent": agent,
         "model": model,
-        "reasoning_effort": CODEX_EFFORT,
+        "reasoning_effort": _effort_for_model(model),
         "driver": rewriter.driver(),
         "authentication": _authentication(),
         "started": layout.stamp(),
@@ -1079,13 +1079,20 @@ def _extra_config(local: bool | None = None) -> list[str]:
     return os.environ.get("EVOLVE_CODEX_EXTRA_CONFIG", "").split()
 
 
+def _effort_for_model(model: str) -> str:
+    # Qwen3.8's template rejects "high". Keep the critic's own effort unchanged.
+    if model == "Qwen3.8-27B" and model == os.getenv("EVOLVE_AUTHOR_MODEL"):
+        return "xhigh"
+    return CODEX_EFFORT
+
+
 # EVOLVE_CODEX_WEB_SEARCH=live (the default) gives sessions codex's web tool
 # (web__run: search_query / open), which the real hardening guidance uses to
 # find sources; set it empty to run sessions without the tool.
 WEB_SEARCH = os.environ.get("EVOLVE_CODEX_WEB_SEARCH", "live")
 
 
-def _provider_overrides(local: bool | None = None) -> list[str]:
+def _provider_overrides(local: bool | None = None, *, base_url: str | None = None) -> list[str]:
     """The provider settings both drivers pass; the SDK takes them as a list.
     ``local`` picks the harness (default: the run's)."""
     local = LOCAL_HARNESS if local is None else local
@@ -1100,7 +1107,7 @@ def _provider_overrides(local: bool | None = None) -> list[str]:
             # codex 0.149 offers the web tool to a custom provider only when its
             # name is exactly "OpenAI"; "openai" gets none, whatever web_search says.
             f"model_providers.oai.name={'OpenAI' if WEB_SEARCH else 'openai'}",
-            f"model_providers.oai.base_url={API_BASE}",
+            f"model_providers.oai.base_url={base_url or API_BASE}",
             "model_providers.oai.env_key=OPENAI_API_KEY",
             # The CLI's defaults give up after a few 429s a few seconds apart; a
             # pooled ChatGPT account under a large run rate-limits for longer, and
@@ -1136,7 +1143,7 @@ def _session_cmd(run: SessionRun, cwd: Path, *, resume: str | None) -> list[str]
         "--model",
         run.meta["model"],
         "--effort",
-        str(CODEX_EFFORT),
+        _effort_for_model(run.meta["model"]),
     ]
     if resume:
         cmd += ["--resume", resume]
@@ -1144,7 +1151,8 @@ def _session_cmd(run: SessionRun, cwd: Path, *, resume: str | None) -> list[str]
 
 
 def _codex_cmd(
-    cwd: Path, model: str, resume: str | None = None, *, local: bool | None = None
+    cwd: Path, model: str, resume: str | None = None, *, local: bool | None = None,
+    base_url: str | None = None,
 ) -> list[str]:
     # Called without an argument when the run has one harness, so the
     # run-wide default (and a test's stand-in for it) applies.
@@ -1155,8 +1163,8 @@ def _codex_cmd(
         "--dangerously-bypass-approvals-and-sandbox",
         "--skip-git-repo-check",
     ]
-    for override in _provider_overrides(local) + [
-        f"model_reasoning_effort={CODEX_EFFORT}"
+    for override in _provider_overrides(local, base_url=base_url) + [
+        f"model_reasoning_effort={_effort_for_model(model)}"
     ]:
         cmd += ["-c", override]
     if ACCOUNT_HOME:
@@ -1601,7 +1609,30 @@ class CodexAgent:
             raise ValueError(
                 "account authentication currently requires the exec driver"
             )
-        env = _codex_env(sd)
+        # The per-kind model survives thread resumes. Keep the verifier on the
+        # default provider and never mutate process-wide settings in worker threads.
+        author = os.getenv("EVOLVE_AUTHOR_MODEL")
+        base_url = None
+        if author and run.meta["model"] == author:
+            if ACCOUNT_HOME or os.getenv("EVOLVE_CODEX_AUTH_FILE") or LOCAL_HARNESS:
+                raise ValueError("a separate author endpoint requires API authentication")
+            base_url = os.environ["EVOLVE_AUTHOR_BASE"]
+            if not base_url or author == CODEX_MODEL:
+                raise ValueError("set a separate author endpoint and distinct model name")
+            (key,) = Path(os.environ["EVOLVE_AUTHOR_KEY_FILE"]).read_text().strip().splitlines()
+            env = _harness_env()
+            env.update(CODEX_HOME=str(sd.codex_home), OPENAI_API_KEY=key,
+                       SYNTH_API_BASE=base_url, SYNTH_MODEL=author)
+            env.pop("SYNTH_KEY_FILE", None)
+            env.pop("ART_KEY_FILE", None)
+        else:
+            env = _codex_env(sd)
+        if author:
+            for name in ("ART_QWEN_KEY_FILE", "EVOLVE_AUTHOR_KEY_FILE", "ROCK_API_KEY",
+                         "ART_ROCK_KEY_FILE", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET",
+                         "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+                         "ALIBABA_CLOUD_SECURITY_TOKEN"):
+                env.pop(name, None)
         # None unless the session records a harness (the local harness):
         # then the run-wide default applies.
         local = run.meta["harness"] == "local" if "harness" in run.meta else None
@@ -1612,10 +1643,10 @@ class CodexAgent:
             cmd = _session_cmd(run, cwd, resume=resume)
             env["CODEX_BIN"] = str(_codex_bin() if local is None else _codex_bin(local))
             env["EVOLVE_CODEX_OVERRIDES"] = "\n".join(
-                _provider_overrides(local) + extra
+                _provider_overrides(local, base_url=base_url) + extra
             )
         else:
-            cmd = _codex_cmd(cwd, run.meta["model"], resume=resume, local=local)
+            cmd = _codex_cmd(cwd, run.meta["model"], resume=resume, local=local, base_url=base_url)
             if extra:
                 at = len(cmd) - 3  # before "-m <model> -"
                 cmd[at:at] = ["-c", extra[0]]
