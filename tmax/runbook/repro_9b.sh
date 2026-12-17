@@ -63,7 +63,6 @@ Options:
   --rewriter NAME     auto (default): claude when ANTHROPIC_API_KEY is set, else
                       claude-account when Claude Code is signed in, else codex when
                       the codex CLI is signed in; or name one of the three
-  --rewriter codex-api uses a Responses gateway; fixed disables online evolution
   --codex-model NAME  model for --rewriter codex (default: model in its config.toml)
   --avg-context N     B300 only: average tokens a rollout holds in KV, to size
                       concurrency from the KV cache (default 51200)
@@ -109,8 +108,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$REWRITER" in
-    auto|claude|claude-account|codex|codex-api|fixed) ;;
-    *) echo "--rewriter must be auto, claude, claude-account, codex, codex-api or fixed" >&2; exit 2 ;;
+    auto|claude|claude-account|codex) ;;
+    *) echo "--rewriter must be auto, claude, claude-account or codex" >&2; exit 2 ;;
 esac
 
 PROBLEMS=0
@@ -121,12 +120,7 @@ check() {  # good message, missing message, test command...
     shift 2
     if "$@"; then ok "$good"; else problem "$bad"; fi
 }
-# BSD realpath lacks -m for not-yet-created output paths on macOS.
-if [ "$(uname -s)" = Darwin ]; then
-    abspath() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
-else
-    abspath() { realpath -m -- "$1"; }
-fi
+abspath() { realpath -m -- "$1"; }
 
 echo "== inputs"
 for v in ROOT VENV MODEL CKPT_ROOT; do
@@ -174,9 +168,7 @@ fi
 
 echo "== credentials (values are not printed)"
 DAYTONA_FILE=$HOME/.config/daytona/env
-if [ "${TT_SANDBOX_BACKEND:-}" = rock ]; then
-    check "ROCK Docker socket" "set TT_ROCK_DOCKER_HOST to a forwarded unix socket" test -S "${TT_ROCK_DOCKER_HOST#unix://}"
-elif [ -f "$DAYTONA_FILE" ] && grep -q '^\(export \)\{0,1\}DAYTONA_API_KEY=.' "$DAYTONA_FILE"; then
+if [ -f "$DAYTONA_FILE" ] && grep -q '^\(export \)\{0,1\}DAYTONA_API_KEY=.' "$DAYTONA_FILE"; then
     ok "DAYTONA_API_KEY in ~/.config/daytona/env"
 else
     problem "DAYTONA_API_KEY=... in ~/.config/daytona/env (the trainer unit reads it there)"
@@ -238,10 +230,6 @@ case "$REWRITER" in
         else
             problem "a Claude Code sign-in in $CLAUDE_HOME_DIR/.credentials.json (run claude, then /login; or set EVOLVE_CLAUDE_ACCOUNT_HOME)"
         fi
-        ;;
-    codex-api)
-        check "gateway key file" "set SYNTH_KEY_FILE" test -s "${SYNTH_KEY_FILE:-}"
-        check "Responses gateway" "set SYNTH_API_BASE and SYNTH_MODEL" test -n "${SYNTH_API_BASE:-}" -a -n "${SYNTH_MODEL:-}"
         ;;
     codex)
         REFUSAL_ROUTE=0
@@ -320,7 +308,7 @@ kv_tokens_per_gpu() {  # GPU index -> KV tokens one single-GPU engine holds, or 
     local mem limit weights per_tok cfg
     mem=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "$1" 2>/dev/null | head -1) || return 0
     limit=$(sed -n 's/^SWE_GPU_MEM_LIMIT=//p' "$RECIPE" | tail -1)
-    weights=$(python3 -c 'import pathlib,sys; print(sum(p.stat().st_size for p in pathlib.Path(sys.argv[1]).glob("*.safetensors")))' "$MODEL")
+    weights=$(du -cb "$MODEL"/*.safetensors 2>/dev/null | tail -1 | cut -f1)
     cfg=$MODEL/config.json
     [ -n "$JQ" ] && [ -f "$cfg" ] || return 0
     per_tok=$("$JQ" -r '(.text_config // .) as $t
@@ -345,7 +333,7 @@ EVAL_CONC=$(((445 + 16) / 32))
 CONC_WHY="the 9B paper run's per-GPU load"
 IS_B300=0
 command -v nvidia-smi >/dev/null \
-    && nvidia-smi --query-gpu=name --format=csv,noheader -i "$GPUS" 2>/dev/null | grep B300 >/dev/null \
+    && nvidia-smi --query-gpu=name --format=csv,noheader -i "$GPUS" 2>/dev/null | grep -q B300 \
     && IS_B300=1
 [ "$IS_B300" = 1 ] || KV_GEN=""
 if [ -n "$KV_GEN" ] && [ $((KV_GEN / AVG_CONTEXT)) -gt "$PER_GEN" ]; then
@@ -426,8 +414,8 @@ TRL_MODEL=$MODEL
 SWE_TB2_VAL_DATA=$TB21_OUT
 TRL_CKPT_ROOT=$CKPT_ROOT
 SYNTH_ENV_FILE=${SYNTH_ENV_FILE:-}
-SYNTH_API_BASE=$(printf %q "${SYNTH_API_BASE:-}")
-SYNTH_MODEL=$(printf %q "${SYNTH_MODEL:-}")
+SYNTH_API_BASE=${SYNTH_API_BASE:-}
+SYNTH_MODEL=${SYNTH_MODEL:-}
 ${ANTHROPIC_BASE_URL:+ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL}
 RL_GPUS=$GPUS
 SWE_DP_SHARD=$TRAINER_GPUS
@@ -439,42 +427,7 @@ ${MAX_SEQS:+SWE_MAX_NUM_SEQS=$MAX_SEQS}
 ${GEN_BACKEND:+SWE_GEN_BACKEND=$GEN_BACKEND}
 ${CUDA_DIR:+CUDA_HOME=$CUDA_DIR}
 EOF
-    if [ "${TT_SANDBOX_BACKEND:-}" = rock ]; then
-        printf 'TT_SANDBOX_BACKEND=rock\nTT_ROCK_DOCKER_HOST=%q\n' "$TT_ROCK_DOCKER_HOST"
-        printf 'TT_ROCK_NETWORK=%q\n' "${TT_ROCK_NETWORK:-bridge}"
-    fi
-    if [ -n "${ART_TRAIN_STEPS:-}" ]; then
-        printf 'SWE_TRAIN_STEPS=%d\n' "$ART_TRAIN_STEPS"
-        printf 'SWE_NUM_ROLLOUT_WORKERS=%d\n' "$((CONC < 16 ? CONC : 16))"
-        printf 'EVOLVE_WORKERS=%d\nEVOLVE_PUBLISH_WORKERS=1\n' "${ART_EDITORS:-1}"
-        echo "TRL_CKPT_MIRROR=0"
-        echo "WANDB_MODE=offline"
-        echo "ART_RL_NO_SYSTEMD=1"
-    fi
     case "$REWRITER" in
-        fixed)
-            echo "SWE_RETUNE_AGENT=none"
-            echo "SWE_EVOLUTION_SIGNALS=0"
-            echo "SWE_DATA_HOT_RELOAD=0"
-            echo "SWE_EVOLVE_SIMPLIFY=0"
-            ;;
-        codex-api)
-            printf 'SYNTH_KEY_FILE=%q\nSYNTH_EFFORT=%q\n' "$SYNTH_KEY_FILE" "${SYNTH_EFFORT:-high}"
-            cat <<EOF
-SWE_RETUNE_AGENT=codex
-SYNTH_WIRE_API=responses
-EVOLVE_CODEX_ACCOUNT_HOME=
-EVOLVE_CODEX_AUTH_FILE=
-EVOLVE_CODEX_MODEL=$SYNTH_MODEL
-EVOLVE_CODEX_WEB_SEARCH=${EVOLVE_CODEX_WEB_SEARCH:-live}
-EVOLVE_MODEL_BY_KIND=${EVOLVE_MODEL_BY_KIND:-}
-EVOLVE_AUTHOR_MODEL=${EVOLVE_AUTHOR_MODEL:-}
-EVOLVE_AUTHOR_BASE=$(printf %q "${EVOLVE_AUTHOR_BASE:-}")
-EVOLVE_AUTHOR_KEY_FILE=$(printf %q "${EVOLVE_AUTHOR_KEY_FILE:-}")
-EVOLVE_CLAUDE_USE_API_KEY=0
-EVOLVE_CLAUDE_REFUSAL_ROUTE=0
-EOF
-            ;;
         claude)
             cat <<EOF
 # rewriter: claude ($WHY)

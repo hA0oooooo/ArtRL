@@ -1,5 +1,4 @@
-"""Run one bounded check on a fresh ROCK host using the Harbor-RSI transport."""
-import argparse
+"""Provide a private Docker client over the Harbor-RSI ROCK transport."""
 import json
 import os
 from pathlib import Path
@@ -51,7 +50,7 @@ def wait_for(proc, file):
 
 
 @contextmanager
-def host(rsi):
+def host(rsi, seconds=3600):
     cfg = json.loads((rsi / "config/exps/rock-harbor-v2.json").read_text())
     transport = rsi / "scripts/rock/ssh_transport.py"
     if not transport.is_file():
@@ -65,7 +64,7 @@ def host(rsi):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity], check=True)
         reply = rock("start", "--cluster", cfg["cluster"], "--image", cfg["image"],
                      "--cpus", str(cfg["cpus"]), "--memory", str(cfg["memory_gib"]),
-                     "--disk", str(cfg["disk_gib"]), "--auto-clear", "900", "--output", "json")
+                     "--disk", str(cfg["disk_gib"]), "--auto-clear", str(seconds), "--output", "json")
         match = re.search(r'"(?:sandboxId|sandbox_id|id)"\s*:\s*"([A-Za-z0-9_-]{16,128})"', reply)
         if not match:
             raise RuntimeError(f"no sandbox ID returned, fields: {list(json.loads(reply))}")
@@ -97,7 +96,7 @@ def host(rsi):
             raise RuntimeError("ROCK host key missing")
         ready = folder / "ready"
         bridge = subprocess.Popen([sys.executable, "-B", transport, "--mode", "client",
-                                   "--ready-file", ready, "--wall-seconds", "900"],
+                                   "--ready-file", ready, "--wall-seconds", str(seconds)],
                                   env={**os.environ, "RSI_ROCK_SANDBOX_ID": sid,
                                        "RSI_ROCK_CLUSTER": cfg["cluster"], "ROCK_API_KEY": key})
         stack.callback(terminate, bridge)
@@ -106,7 +105,7 @@ def host(rsi):
         known = folder / "known_hosts"
         known.write_text(f"[127.0.0.1]:{port} {match.group()}\n")
         socket = folder / "docker.sock"
-        ssh = subprocess.Popen(["ssh", "-o", "LogLevel=ERROR", "-F", "/dev/null", "-N", "-i", identity, "-p", port,
+        ssh = subprocess.Popen(["ssh", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=20", "-F", "/dev/null", "-N", "-i", identity, "-p", port,
                                 "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                                 "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
                                 "-o", "ExitOnForwardFailure=yes", "-L", f"{socket}:127.0.0.1:2375",
@@ -117,15 +116,3 @@ def host(rsi):
         subprocess.run(["docker", "-H", endpoint, "version", "--format", "{{.Server.Version}}"],
                        check=True, timeout=20)
         yield endpoint
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rsi", type=Path, required=True)
-    parser.add_argument("command", nargs="+")
-    args = parser.parse_args()
-    with host(args.rsi.resolve()) as endpoint:
-        env = dict(os.environ, TT_SANDBOX_BACKEND="rock", TT_ROCK_DOCKER_HOST=endpoint)
-        env.pop("ROCK_API_KEY", None)
-        env.pop("ART_ROCK_KEY_FILE", None)
-        subprocess.run(args.command, env=env, check=True, timeout=720)

@@ -18,16 +18,16 @@ def monitor(cfg):
     return module
 
 
-def select(cfg, family, count, *, queue=None):
+def select(cfg, count, *, queue=None):
     m = monitor(cfg)
-    queue = queue or cfg["ART_AMD_QUEUE" if family == "mi308x" else "ART_CUDA_QUEUE"]
+    queue = queue or cfg["ART_AMD_QUEUE"]
     project = dict(m.QUEUES).get(queue)
     if not project:
         raise ValueError("queue is absent from the current allowlist")
     _, _, card, _, _, free, pending = m.query(m.nebula_cli(), queue, project)
     if free is None:
         raise RuntimeError(f"queue status unavailable: {pending}")
-    if family not in str(card).lower() or (family == "4090" and "48GB" not in card.upper()):
+    if "mi308x" not in str(card).lower():
         raise ValueError(f"unexpected card: {card}")
     if free < count:
         raise RuntimeError(f"need {count} cards, only {free} reported free")

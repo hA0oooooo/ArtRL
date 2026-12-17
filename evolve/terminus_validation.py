@@ -231,12 +231,7 @@ class TerminalProbe:
             f'echo "SCREEN $(tmux -S "$sock" capture-pane -p -t {session} | cksum)"; '
             'if grep -q ":/student$" /proc/$pane/cgroup 2>/dev/null; then '
             "echo \"STUDENT $(tr '\\n' ' ' < /sys/fs/cgroup/student/cgroup.procs)\"; "
-            "fi; echo STAT; "
-            # The sandbox can be Linux even when the controller is on macOS.
-            'if [ "$(uname -s)" = Darwin ]; then '
-            "ps -A -o pid=,ppid=,pgid=,tpgid=,state=,comm= | "
-            """awk '{n=split($6,part,"/"); print $1, "(" part[n] ")", substr($5,1,1), $2, $3, 0, 0, $4}'; """
-            "else cat /proc/[0-9]*/stat 2>/dev/null; fi; exit 0"
+            "fi; echo STAT; cat /proc/[0-9]*/stat 2>/dev/null; exit 0"
         )
 
     async def sample(self) -> dict:

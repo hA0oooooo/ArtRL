@@ -1,7 +1,0 @@
-**
-!tmax/
-!tmax/runbook/
-!tmax/runbook/pyproject.toml
-!tmax/runbook/uv.lock
-!nebula/
-!nebula/install_recipe.sh
