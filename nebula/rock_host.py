@@ -50,7 +50,12 @@ def wait_for(proc, file):
 
 
 @contextmanager
-def host(rsi, seconds=3600):
+def host(rsi=None, seconds=3600):
+    endpoint = os.getenv("TT_ROCK_DOCKER_HOST")
+    if endpoint:
+        yield endpoint
+        return
+    rsi = rsi or Path(__file__).resolve().parents[2] / "Harbor-RSI"
     cfg = json.loads((rsi / "config/exps/rock-harbor-v2.json").read_text())
     transport = rsi / "scripts/rock/ssh_transport.py"
     if not transport.is_file():

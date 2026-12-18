@@ -67,12 +67,16 @@ class RockSandbox:
             raise RuntimeError(f"ROCK docker {args[0]} exited {proc.returncode}: {stderr[-800:]}")
         return proc.returncode, stdout, stderr
 
+    async def build(self):
+        archive = build_archive(self.dockerfile, self.context)
+        self.image = "artrl-task:" + hashlib.sha256(archive).hexdigest()
+        await self._docker("build", "-q", "-t", self.image, "-", data=archive,
+                           timeout=int(os.getenv("TT_DAYTONA_CREATE_TIMEOUT", "900")))
+        return self.image
+
     async def __aenter__(self):
         if self.dockerfile:
-            archive = build_archive(self.dockerfile, self.context)
-            self.image = "artrl-task:" + hashlib.sha256(archive).hexdigest()
-            await self._docker("build", "-q", "-t", self.image, "-", data=archive,
-                               timeout=int(os.getenv("TT_DAYTONA_CREATE_TIMEOUT", "900")))
+            await self.build()
         try:
             await self._docker("run", "-d", "--name", self.sandbox_id, "--network", self.network,
                                "--cpus", str(self.cpu), "--memory", f"{self.memory}g",

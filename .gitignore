@@ -96,3 +96,9 @@ tmax/runbook/profiles/nebula-*.env
 xdl_config_*.json*
 /nebula/private/
 /nebula/stage/
+
+# Local experiment data when ART_DATA points inside this checkout
+/ArtRL-data/
+/results/
+/checkpoints/
+/prepared/

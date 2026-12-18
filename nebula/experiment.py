@@ -27,7 +27,7 @@ def task(name):
 
 def solve_prompt(t):
     return (
-        f"You are fixing a Python file in an isolated terminal. The single available action overwrites "
+        "You are fixing a Python file in an isolated terminal. The single available action overwrites "
         f"/app/{t['name']}.py. Submit the entire replacement file including imports in a single python "
         "code block, no prose. Keep all public functions and omit demonstrations. Be concise.\n"
         f"Task:\n{t['instruction']}\n\nExisting file:\n{t['code']}"
@@ -45,18 +45,12 @@ class Policy:
     def __init__(self, run, output):
         self.channel = Channel(settings(), run)
         self.output = Path(output)
-        self.output.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def call(self, step, op, prompt=None, **kw):
         path = self.output / f"{step:02d}-{op}.json"
         req = dict(id=step, op=op, **kw)
         if prompt:
             req["messages"] = [dict(role="user", content=prompt)]
-        if path.exists():
-            saved = json.loads(path.read_text())
-            if saved["request"] != req:
-                raise ValueError(f"changed request for {step}")
-            return saved["rows"]
         self.channel.put(req)
         deadline = time.monotonic() + 1800
         from alibabacloud_oss_v2.exceptions import OperationError
@@ -93,36 +87,38 @@ class Grader:
     def __init__(self):
         self.images = {}
 
-    async def prepare(self, t):
+    async def image(self, t):
         from harness.sandbox.rock import RockSandbox
         import base64
 
+        if t["name"] in self.images:
+            return self.images[t["name"]]
         env = t["pkg"] / "environment"
         context = {
             str(p.relative_to(env)): base64.b64encode(p.read_bytes()).decode()
             for p in env.rglob("*")
             if p.is_file() and p.name != "Dockerfile"
         }
-        async with RockSandbox(
-            "", dockerfile=(env / "Dockerfile").read_text(), build_context=context, network_block_all=True
-        ) as sb:
-            self.images[t["name"]] = sb.image
+        builder = RockSandbox("", dockerfile=(env / "Dockerfile").read_text(), build_context=context)
+        self.images[t["name"]] = await builder.build()
+        return self.images[t["name"]]
 
     async def grade(self, t, candidates):
         import asyncio
         from harness.sandbox.rock import RockSandbox
 
-        if t["name"] not in self.images:
-            await self.prepare(t)
+        image = await self.image(t)
+        tests = t["pkg"] / "tests"
+        files = {name: (tests / name).read_text() for name in ("pytest.ini", "test.sh")}
+        files["test_outputs.py"] = t["tests"]
         slots = asyncio.Semaphore(4)
 
         async def one(source):
-            async with slots, RockSandbox(self.images[t["name"]], network_block_all=True, cpu=1, memory=2) as sb:
+            async with slots, RockSandbox(image, network_block_all=True, cpu=1, memory=2) as sb:
                 await sb.write_file("/app/" + t["name"] + ".py", source)
-                await sb.write_file("/tests/test_outputs.py", t["tests"])
-                await sb.write_file("/tests/pytest.ini", (t["pkg"] / "tests/pytest.ini").read_text())
-                await sb.write_file("/tests/test.sh", (t["pkg"] / "tests/test.sh").read_text())
-                rc, out, err = await sb.exec("cd /app && bash /tests/test.sh", timeout=120)
+                for name, data in files.items():
+                    await sb.write_file("/tests/" + name, data)
+                rc, _, _ = await sb.exec("cd /app && bash /tests/test.sh", timeout=120)
                 if rc:
                     raise RuntimeError(f"verifier infrastructure failure: {rc}")
                 report = json.loads(await sb.read_file("/logs/verifier/ctrf.json"))
@@ -140,12 +136,11 @@ class Grader:
         return await asyncio.gather(*(one(c) for c in candidates))
 
 
-def author_prompt(t, attempts, grades, peers, lineage):
+def author_prompt(t, attempts, grades, peers):
     scores = [r["reward"] for r in grades]
     assert len(scores) == 12 and sum(scores) in (0, 12)
     harder = all(scores)
     traces = [dict(code=block(a["text"]), result=g) for a, g in zip(attempts, grades, strict=True)]
-    repair = t["reference"]
     goal = (
         "All solutions pass. Add one substantive, realistic, unambiguous requirement that breaks "
         "their common strategy. Preserve the old requirements and old API. Do not disclose an algorithm."
@@ -160,8 +155,8 @@ def author_prompt(t, attempts, grades, peers, lineage):
         "new problem (under 230 words), then a python block with the entire working reference module "
         "(under 650 tokens). Do not write tests or include hidden tests in the instruction.\n"
         f"Parent instruction:\n{t['instruction']}\nInitial file:\n{t['code']}\n"
-        f"Verified parent solution:\n{repair}\nParent tests:\n{t['tests']}\n"
-        f"Prior versions: {json.dumps(lineage)}\nOther mixed task examples: {json.dumps(peers)}\n"
+        f"Verified parent solution:\n{t['reference']}\nParent tests:\n{t['tests']}\n"
+        f"Prior versions: []\nOther mixed task examples: {json.dumps(peers)}\n"
         f"Student file-write trajectories and test results: {json.dumps(traces)}"
     )
 
@@ -172,8 +167,7 @@ def revision(t, answer):
     return dict(t, instruction=block(answer["text"], "instruction"), reference=block(answer["text"]))
 
 
-def write_tests(t):
-    """A new API call. Only the revised task, public workspace and previous tests are visible."""
+def api_response(messages):
     cfg = settings()
     os.environ.update(
         SYNTH_MODEL=cfg["ART_REWRITER_MODEL"],
@@ -184,6 +178,11 @@ def write_tests(t):
     )
     import llm_client
 
+    return llm_client.chat_response(messages, retries=2)
+
+
+def write_tests(t):
+    """A new API call. Only the revised task, public workspace and previous tests are visible."""
     prompt = (
         "Write a complete standalone pytest file for this Python task. Return one python code block "
         "only. Cover every explicit requirement including boundary cases, independently compute "
@@ -192,7 +191,7 @@ def write_tests(t):
         "working directory convention. No network or shell calls.\n"
         f"Task:\n{t['instruction']}\nPublic starting file:\n{t['code']}\nPrior verifier:\n{t['tests']}"
     )
-    result = llm_client.chat_response([dict(role="user", content=prompt)], retries=2)
+    result = api_response([dict(role="user", content=prompt)])
     choice = result["choices"][0]
     if choice["finish_reason"] != "stop":
         raise ValueError("incomplete verifier")
@@ -203,9 +202,7 @@ async def reference(grader, t):
     """Read back the final source after the package's recorded actions, including follow-up fixes."""
     from harness.sandbox.rock import RockSandbox
 
-    if t["name"] not in grader.images:
-        await grader.prepare(t)
-    async with RockSandbox(grader.images[t["name"]], network_block_all=True) as sb:
+    async with RockSandbox(await grader.image(t), network_block_all=True) as sb:
         actions = json.loads((t["pkg"] / "solution/gpt6_actions.json").read_text())
         for a in actions:
             if a["kind"] == "terminal_action" and a["keystrokes"].strip():
@@ -247,13 +244,12 @@ async def assess(policy, grader, step, t, seed):
     return t, rows, grades
 
 
-async def rewrite(policy, grader, step, parent, peers, lineage):
+async def rewrite(policy, grader, step, parent, peers):
     t, rows, grades = parent
-    prompt = author_prompt(t, rows, grades, peers, lineage)
-    (answer,) = policy.call(step, "author", prompt, limit=4096, seed=507 + 2 * len(lineage))
+    prompt = author_prompt(t, rows, grades, peers)
+    (answer,) = policy.call(step, "author", prompt, limit=4096, seed=507)
     child = revision(t, answer)
     child["tests"] = write_tests(child)
-    save(policy.output / f"{step:02d}-revision.json", {k: v for k, v in child.items() if k != "pkg"})
     controls = await grader.grade(child, [t["code"], t["reference"], child["reference"]])
     save(policy.output / f"{step:02d}-controls.json", controls)
     harder = count(grades) == 12
@@ -264,6 +260,7 @@ async def rewrite(policy, grader, step, parent, peers, lineage):
         valid = prior["reward"]
     if not valid:
         raise ValueError(f"reference or initial-state control failed: {controls}")
+    save(policy.output / "revision.json", {k: v for k, v in child.items() if k != "pkg"})
     return child
 
 
@@ -302,12 +299,13 @@ async def run(policy, grader, fixed=None):
             save(policy.output / f"{name}-controls.json", controls)
             groups.append(await assess(policy, grader, step, t, 3407))
 
-        saturated = next((g for g in groups if count(g[2]) in (0, 12)), None)
-        if saturated is None:
+        for parent_id, saturated in enumerate(groups, 1):
+            if count(saturated[2]) in (0, 12):
+                break
+        else:
             raise RuntimeError("neither seed needs rewriting")
         parent = saturated[0]
-        parent_id = next(i for i, g in enumerate(groups, 1) if g is saturated)
-        child = await rewrite(policy, grader, step + 1, saturated, peer_memory(groups), [])
+        child = await rewrite(policy, grader, step + 1, saturated, peer_memory(groups))
         child_id = step + 2
         _, rows, grades = await assess(policy, grader, child_id, child, seed)
         pair_id = child_id + 1
@@ -341,7 +339,8 @@ if __name__ == "__main__":
     if not policy.channel.get().get("ready"):
         parser.error("wait for READY on the new GPU worker before starting")
     try:
-        with host(ROOT.parent / "Harbor-RSI") as endpoint:
+        policy.output.mkdir(mode=0o700, parents=True)
+        with host() as endpoint:
             os.environ["TT_ROCK_DOCKER_HOST"] = endpoint
             asyncio.run(run(policy, Grader(), args.fixed))
     finally:

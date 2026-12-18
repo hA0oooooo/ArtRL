@@ -1,0 +1,14 @@
+# Controller on Python 3.12. ROCm workers use launch.py and the supplied image.
+aiohttp==3.14.5
+alibabacloud-oss-v2==1.4.2
+datasets==5.2.0
+einops==0.8.2
+huggingface-hub==1.33.0
+openai==3.72.0
+pyarrow==26.0.1
+spmd-types==0.2.1
+tensorboard==2.22.0
+torch==2.15.0
+torchdata==0.11.0
+transformers==5.14.1
+tyro==1.0.17

@@ -1,4 +1,4 @@
-"""One MI308X host. Each rank samples with the same 9B policy and contributes gradients."""
+"""Shared MI308X model loading, sampling, and Gloo-synchronized DPPO updates."""
 
 import json
 import os
@@ -13,13 +13,14 @@ import torch.distributed as dist
 
 for optional in ("torchvision", "torchaudio", "librosa", "flash_attn", "fla", "causal_conv1d"):
     sys.modules[optional] = None
-from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration, Qwen3ForCausalLM
 from backbone.torchtitan.rl.losses.dppo import DPPOLoss
 
 
 def load(role):
     tok = AutoTokenizer.from_pretrained(role, local_files_only=True)
-    model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
+    cls = Qwen3ForCausalLM if role == "small" else Qwen3_5ForConditionalGeneration
+    model, info = cls.from_pretrained(
         role, dtype=torch.bfloat16, local_files_only=True, output_loading_info=True
     )
     if info["missing_keys"] or info["mismatched_keys"]:
@@ -37,7 +38,8 @@ def sample(pair, req, count):
     chat = tok.apply_chat_template(
         req["messages"], tokenize=False, add_generation_prompt=True, enable_thinking=False
     )
-    inputs = tok(chat, return_tensors="pt", add_special_tokens=False).to("cuda")
+    tok.padding_side = "left"
+    inputs = tok(chat, return_tensors="pt", padding=True, add_special_tokens=False).to("cuda")
     record = req["op"] == "solve"
     out = model.generate(
         **inputs,
@@ -68,7 +70,9 @@ def sample(pair, req, count):
         stop = next((j + 1 for j, t in enumerate(ids) if t in stops), len(ids))
         text.append(
             dict(
-                text=tok.decode(ids[:stop], skip_special_tokens=True), tokens=stop, complete=ids[stop - 1] in stops
+                text=tok.decode(ids[:stop], skip_special_tokens=True),
+                tokens=stop,
+                complete=ids[stop - 1] in stops,
             )
         )
         if record:
@@ -76,18 +80,23 @@ def sample(pair, req, count):
     return text, traces
 
 
-def train(model, traces, rewards, rank, size, state):
-    """One group per update, with the original DPPO mask and sharded FP32 AdamW state."""
-    rewards = torch.tensor(rewards, dtype=torch.float32)
-    assert len(rewards) == len(traces) * size and 0 < rewards.sum() < len(rewards)
-    adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+def train(model, traces, rewards, rank, size, state, *, local_adv=None):
+    """One DPPO update. Multi-task batches pass pre-normalized, local advantages."""
+    if local_adv is None:
+        r = torch.tensor(rewards, dtype=torch.float32)
+        assert len(r) == len(traces) * size and 0 < r.sum() < len(r)
+        local_adv = ((r - r.mean()) / (r.std(unbiased=False) + 1e-8)).chunk(size)[rank]
+    assert len(local_adv) == len(traces)
     params = [p for p in model.parameters() if p.requires_grad]
     own = params[rank::size]
     model.train()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.zero_grad(set_to_none=True)
-    tokens = torch.tensor(sum(len(old) for _, old in traces), device="cpu")
+    tokens = torch.tensor(sum(len(old) for _, old in traces), dtype=torch.long)
     dist.all_reduce(tokens)
+    total = tokens.item()
+    if total < 1:
+        raise ValueError("no valid training tokens")
     objective = DPPOLoss(DPPOLoss.Config())
     for i, (seq, old) in enumerate(traces):
         n = len(old)
@@ -97,23 +106,51 @@ def train(model, traces, rewards, rank, size, state):
         loss, _ = objective(
             logits,
             ids[:, -n:],
-            global_valid_tokens=tokens.item(),
+            global_valid_tokens=total,
             generator_logprobs=old,
-            advantages=adv[rank * len(traces) + i].cuda().expand_as(old),
+            advantages=local_adv[i].cuda().expand_as(old),
             loss_mask=torch.ones_like(old, dtype=torch.bool),
         )
         if not torch.isfinite(loss):
             raise ArithmeticError("invalid DPPO loss")
         loss.backward()
         del loss, logits
-    for p in params:
-        if p.grad is not None:
-            # Gloo uses the host's loopback interface. Reduce in FP32 before rounding.
-            buf = p.grad.detach().float().contiguous().cpu()
+    # A rank can receive no mixed samples. Match collectives on every rank
+    # without applying Adam momentum to globally unused parameters.
+    active = torch.tensor([p.grad is not None for p in params], dtype=torch.int32)
+    dist.all_reduce(active, op=dist.ReduceOp.MAX)
+    sharded = size >= 8
+    for i, (p, used) in enumerate(zip(params, active.tolist(), strict=True)):
+        if not used:
+            continue
+        buf = (
+            torch.zeros(p.shape, dtype=torch.float32)
+            if p.grad is None
+            else p.grad.detach().float().contiguous().cpu()
+        )
+        if sharded:
+            dist.reduce(buf, dst=i % size)
+        else:
             dist.all_reduce(buf)
-            p.grad.copy_(buf)
-            del buf
-    norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+        if not sharded or rank == i % size:
+            p.grad = buf.to(p)
+        else:
+            p.grad = None
+        del buf
+    if sharded:
+        norm = torch.stack([p.grad.float().norm() for p in own if p.grad is not None]).norm().square().cpu()
+        dist.all_reduce(norm)
+        norm.sqrt_()
+        if not torch.isfinite(norm):
+            raise ArithmeticError("non-finite gradient norm")
+        scale = min(1.0, 1.0 / (norm.item() + 1e-6))
+        for p in own:
+            if p.grad is not None:
+                p.grad.mul_(scale)
+    else:
+        norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+    if rank == 0:
+        print("GRAD", norm.item(), flush=True)
     if not state:
         master = [p.detach().float() for p in own]
         state["master"] = master
@@ -131,8 +168,8 @@ def train(model, traces, rewards, rank, size, state):
             p.copy_(m)
         for i, p in enumerate(params):
             src = i % size
-            buf = p.float().contiguous().cpu() if rank == src else torch.empty(p.shape, dtype=torch.float32)
-            dist.broadcast(buf, src=src)
+            buf = p.contiguous().cpu() if rank == src else torch.empty(p.shape, dtype=p.dtype)
+            dist.broadcast(buf.view(torch.uint8), src=src)
             if rank != src:
                 p.copy_(buf)
             del buf
@@ -197,7 +234,7 @@ def main():
     if rank == 0:
         exchange(links["write"], dict(id=0, ready=size))
         print("READY", size, flush=True)
-    for step in range(1, 65):
+    for step in range(1, 2049):
         obj = [None]
         if rank == 0:
             for _ in range(540):
@@ -218,7 +255,19 @@ def main():
         print("BEGIN", rank, step, op, flush=True)
         torch.manual_seed(req.get("seed", 3407) + rank)
         result = []
-        if op == "solve":
+        if op == "panel":
+            # Each solver rank handles a disjoint slice. B and C have dedicated author ranks.
+            who = req["role"]
+            if who == "solver":
+                batch = req["messages"][rank::size]
+                if batch:
+                    rows, _ = sample(solver, dict(req, messages=batch), 1)
+                    result = [dict(row, index=rank + i * size) for i, row in enumerate(rows)]
+            elif rank == {"B": 0, "C": 1}[who]:
+                if author is None:
+                    author = load("author" if who == "B" else "small")
+                result, _ = sample(author, req, 1)
+        elif op == "solve":
             assert req["count"] % size == 0
             result, cache[step] = sample(solver, req, req["count"] // size)
         elif op == "author" and rank == 0:
@@ -236,6 +285,8 @@ def main():
         dist.all_gather_object(gathered, result)
         if rank == 0:
             rows = sum(gathered, [])
+            if op == "panel" and req["role"] == "solver":
+                rows.sort(key=lambda row: row["index"])
             print("DONE", step, op, len(rows), rows if op == "train" else "", flush=True)
             exchange(links["write"], dict(id=step, rows=rows))
     dist.destroy_process_group()

@@ -1,42 +1,38 @@
-"""Use the operator's current queue monitor as the only project/queue allowlist."""
+"""Read MI308X availability for the private queue:project pairs in .env."""
+
 import argparse
-import importlib.util
-from datetime import datetime
-from pathlib import Path
-from zoneinfo import ZoneInfo
+import json
+import subprocess
 
 from check import settings
 
 
-def monitor(cfg):
-    path = Path(cfg["ART_QUEUE_MONITOR"]).expanduser()
-    if not path.is_file():
-        raise ValueError("set ART_QUEUE_MONITOR to nebula_queue_status.py")
-    spec = importlib.util.spec_from_file_location("queue_monitor", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def select(cfg, count, *, queue=None):
-    m = monitor(cfg)
+    allowed = dict(pair.strip().split(":", 1) for pair in cfg["ART_AMD_QUEUES"].split(",") if pair.strip())
     queue = queue or cfg["ART_AMD_QUEUE"]
-    project = dict(m.QUEUES).get(queue)
-    if not project:
-        raise ValueError("queue is absent from the current allowlist")
-    _, _, card, _, _, free, pending = m.query(m.nebula_cli(), queue, project)
+    if queue not in allowed:
+        raise ValueError("choose an MI308X queue from ART_AMD_QUEUES")
+    project = allowed[queue]
+    data = json.loads(
+        subprocess.check_output(
+            ["nebula-cli", "queue", "get", queue, "--project", project, "--output", "json"],
+            timeout=30,
+        )
+    )
+    cards = data.get("gpu_card_list") or []
+    if not cards or "mi308x" not in cards[0].lower():
+        raise ValueError("expected an MI308X queue")
+    quota = data["guarantee_queue_detail"]
+    free = quota.get("free", {}).get("gpu")
     if free is None:
-        raise RuntimeError(f"queue status unavailable: {pending}")
-    if "mi308x" not in str(card).lower():
-        raise ValueError(f"unexpected card: {card}")
+        free = max(0, quota["quota"]["gpu"] - quota["used"]["gpu"])
+    print(queue, cards[0], "free", free, "waiting jobs", data.get("queueing_job_count", 0))
     if free < count:
         raise RuntimeError(f"need {count} cards, only {free} reported free")
-    print(datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
-          queue, card, "free", free, "waiting jobs", pending)
     return project, queue
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    monitor(settings()).main()
+    parser.add_argument("--queue")
+    select(settings(), 0, queue=parser.parse_args().queue)
