@@ -1,6 +1,5 @@
 """Control a synchronized multi-node DPPO update with original ROCK test packages."""
 
-import argparse
 import asyncio
 import json
 import os
@@ -8,24 +7,18 @@ import secrets
 import shlex
 import time
 from datetime import datetime
-from pathlib import Path
 
 import alibabacloud_oss_v2 as oss
 from check import ROOT, settings
 from compare import parent, parse_grade, read, replay, sandbox, verifier_timeout
-from experiment import Grader, block, save, solve_prompt
+from experiment import Grader, block, save
 from launch import Channel, launch
-from rock_host import host
-
-
-def source():
-    (mix,) = (ROOT / settings()["ART_DATA"] / "prepared/mixes").glob("*/mix.jsonl")
-    return mix.parent / "sources/calibforge-partial/tasks"
+from scripts.inband_eval.prepare import public_task, solve_prompt, source, task_catalog
 
 
 async def prepare(data):
     """Rebuild from the seed packages and check controls before using any rewards."""
-    slots = asyncio.Semaphore(5)
+    slots = asyncio.Semaphore(min(5, int(os.getenv("ART_GRADERS", "12"))))
     base = source()
 
     async def one(row):
@@ -58,19 +51,12 @@ async def prepare(data):
 def batch_tasks(size, revision=None):
     """Preserve task order: each prompt's seed depends on its position."""
     base = source()
-    pairs = Path(__file__).with_name("tasks.tsv").read_text().splitlines()[:size]
+    entries = [r for r in task_catalog() if r["bank"] == "screen"]
     child = read(revision) if revision else None
     tasks = []
-    for line in pairs:
-        name, filename = line.split("\t")
-        pkg = base / name
-        task = {
-            "name": Path(filename).stem,
-            "code": (pkg / "environment/files" / filename).read_text(),
-            "instruction": (pkg / "instruction.md").read_text(),
-        }
-        if filename not in task["instruction"]:
-            raise ValueError(f"{name}: missing target filename")
+    for item in entries[:size]:
+        name, filename = item["id"], item["file"]
+        task = public_task(base, item)
         row = {"id": name, "file": filename}
         if child and task["name"] == child["name"] and task["code"] == child["code"]:
             task["instruction"] = child["instruction"]
@@ -86,7 +72,7 @@ def batch_tasks(size, revision=None):
 
 def submit(args):
     cfg = settings()
-    base = ROOT / cfg["ART_DATA"] / "results"
+    base = ROOT / "output" / "online"
     run = datetime.now().strftime("%m%d%H%M%S") + "-" + secrets.token_hex(4)
     if args.evaluate:
         src = base / args.evaluate
@@ -125,7 +111,11 @@ async def grade_group(task, rows, slots):
         tests["tests/test_outputs.py"] = task["tests"]
 
     async def grade(candidate):
-        files = {**tests, "app/" + task["file"]: block(candidate["text"])}
+        files = tests.copy()
+        target = "/app/" + task["file"]
+        submission = block(candidate["text"])
+        if not task.get("execute"):
+            files[target.lstrip("/")] = submission
         writes = [
             f"printf '%s' {shlex.quote(text)} > {shlex.quote('/' + name)}" for name, text in files.items()
         ]
@@ -143,10 +133,21 @@ async def grade_group(task, rows, slots):
             ]
         )
         async with slots, sandbox(task["image"]) as sb:
+            if task.get("execute"):
+                await sb.write_file(target, submission)
+                await sb.exec(
+                    "cd /app && python3 " + shlex.quote(target), timeout=timeout
+                )
             rc, out, err = await sb.exec(cmd, timeout=timeout)
+            if rc == 124:
+                return dict(reward=None, passed=0, total=0, failed=["verifier_timeout"], seconds=timeout)
+            if rc and "ctrf.json" in err:
+                events = await sb.read_file("/sys/fs/cgroup/memory.events")
+                if int(dict(line.split() for line in events.splitlines()).get("oom_kill", 0)):
+                    return dict(reward=None, passed=0, total=0, failed=["container_oom"], memory_gib=2)
         log, sep, data = out.rpartition("\nART_RESULT\n")
         if rc or not sep:
-            raise RuntimeError(f"verifier failed {rc}")
+            raise RuntimeError(f"verifier failed {rc}: {err[-250:]}")
         score, report = data.split("\n", 1)
         reward = int(score)
         results = json.loads(report)["results"]
@@ -183,8 +184,8 @@ async def grade_group(task, rows, slots):
     return results
 
 
-async def evaluate(data, rows, output):
-    slots = asyncio.Semaphore(12)
+async def evaluate(data, rows, output, *, allow_unscored=False):
+    slots = asyncio.Semaphore(int(os.getenv("ART_GRADERS", "12")))
 
     async def one(i, task, answers):
         path = output / f"grade-{i:02d}.json"
@@ -194,10 +195,12 @@ async def evaluate(data, rows, output):
         grades = read(path)
         assert len(grades) == len(answers) == 12
         scores = [g["reward"] for g in grades]
+        if None in scores and not allow_unscored:
+            raise RuntimeError(f"unscored rollout for {task['id']}, see {path}")
         print(
             "graded",
             i,
-            sum(scores),
+            sum(s for s in scores if s is not None),
             sum(not row["complete"] for row in answers),
             flush=True,
         )
@@ -261,7 +264,7 @@ def cleanup(channel, size):
 
 def drive(run):
     cfg = settings()
-    output = ROOT / cfg["ART_DATA"] / "results" / run
+    output = ROOT / "output" / "online" / run
     data = read(output / "batch.json")
     asyncio.run(prepare(data))
     save(output / "batch.json", data)
@@ -294,20 +297,6 @@ def drive(run):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--queue")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--drive", metavar="RUN")
-    mode.add_argument("--evaluate", metavar="RUN", help="replay a verified checkpoint on its original batch")
-    mode.add_argument("--batch-size", type=int, choices=[4, 32])
-    parser.add_argument("--cards", type=int, choices=[16, 32, 64], default=16)
-    parser.add_argument("--seed", type=int)
-    parser.add_argument("--limit", type=int, default=3072)
-    parser.add_argument("--revision", type=Path)
-    args = parser.parse_args()
-    if args.drive:
-        with host() as endpoint:
-            os.environ["TT_ROCK_DOCKER_HOST"] = endpoint
-            drive(args.drive)
-    else:
-        submit(args)
+    from scripts.online.run import main
+
+    main()

@@ -79,6 +79,7 @@ tmax/runbook/error-reports/
 !.env.example
 .venv/
 .pytest_cache/
+.ruff_cache/
 tmax/runbook/profiles/nebula-*.env
 # Private runtime inputs and Nebula CLI scratch files
 *.read.json
@@ -102,3 +103,6 @@ xdl_config_*.json*
 /results/
 /checkpoints/
 /prepared/
+
+# Private experiment inputs, traces, checkpoints and frozen archives
+/output/

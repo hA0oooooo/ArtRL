@@ -1,0 +1,75 @@
+{
+  "batch": "2026-12-19",
+  "inputs_sha256": {
+    "extra/inputs.json": "984c4e31f04f4e3c5f8627e8a5f9e61ac2b49d986d5238f03cfac08e2f3dbc2b",
+    "panel-02/ids.json": "899534971f8ac6e2bd613c568a0835c6a1d2a69beb4f44cc93cc9a498e5eb8f9",
+    "panel-03/ids.json": "183e57fe795e212b7767da73706eb49a1618b0f2e0669f07f180dfd452f6ec87",
+    "panel-04/ids.json": "c78c284383edb7f93741ab91bbc8f96063ffcc311db64723e468886753462c91",
+    "pilot/ids.json": "2486178ab5c063efc5c11509b4cb83a6375f0ccc3f3db5f6d82d0670d4fac1ea",
+    "screen/inputs.json": "3b8f70af8eaca566ecbcb0b1c6ceb0aef1ad0d9c2076e4ca20d1c020c3004d94"
+  },
+  "inband_eval": [
+    {
+      "round": 1,
+      "arm": "A",
+      "attempts": 31,
+      "all_wrong": 31,
+      "accepted": 3,
+      "inband": 0
+    },
+    {
+      "round": 1,
+      "arm": "B",
+      "attempts": 31,
+      "all_wrong": 31,
+      "accepted": 0,
+      "inband": 0
+    },
+    {
+      "round": 1,
+      "arm": "C",
+      "attempts": 31,
+      "all_wrong": 31,
+      "accepted": 0,
+      "inband": 0
+    },
+    {
+      "round": 2,
+      "arm": "A",
+      "attempts": 30,
+      "all_wrong": 30,
+      "accepted": 1,
+      "inband": 0
+    },
+    {
+      "round": 2,
+      "arm": "B",
+      "attempts": 30,
+      "all_wrong": 30,
+      "accepted": 1,
+      "inband": 0
+    },
+    {
+      "round": 2,
+      "arm": "C",
+      "attempts": 30,
+      "all_wrong": 30,
+      "accepted": 0,
+      "inband": 0
+    }
+  ],
+  "solver_rl": {
+    "train": {
+      "scored": 96,
+      "base": 14,
+      "fixed": 16,
+      "evolve": 16
+    },
+    "held": {
+      "scored": 95,
+      "base": 6,
+      "fixed": 10,
+      "evolve": 10
+    }
+  }
+}

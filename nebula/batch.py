@@ -132,29 +132,18 @@ def checkpoint(model, links, rank, size):
     }
 
 
-def main():
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("gloo", timeout=timedelta(minutes=40))
-    rank, size = dist.get_rank(), dist.get_world_size()
-    config = json.loads(Path("training.json").read_text())
-    links = json.loads(Path("channel.read.json").read_text())
-    assert size == len(links["parts"]) and torch.version.hip
-    probe = torch.tensor(rank + 1, dtype=torch.long)
-    dist.all_reduce(probe)
-    assert probe.item() == size * (size + 1) // 2
-    pair = load("solver")
-    if rank == 0:
-        print("READY", size, flush=True)
+def generate(pair, config, links, rank, size):
     local = {}
-    pieces = max(1, size // len(config["prompts"]))
-    assert 12 % pieces == 0 and len(config["prompts"]) * pieces >= size
+    pieces = 1 if config.get("evaluate") else max(1, size // len(config["prompts"]))
+    assert 12 % pieces == 0
     for idx in range(rank, len(config["prompts"]) * pieces, size):
         local[idx] = rollout(
             pair,
             config["prompts"][idx // pieces],
-            config["seed"] + idx,
+            config["seed"]
+            + (config["sample_ids"][idx] if "sample_ids" in config else idx),
             config["limit"],
-            12 // pieces,
+            1 if config.get("author_role") else 12 // pieces,
         )
         print("BATCH", rank, idx, sum(len(r["old"]) for r in local[idx]), flush=True)
     exchange(links["parts"][rank]["trace"], local)
@@ -165,28 +154,10 @@ def main():
         i: [row for j in range(pieces) for row in blocks[i * pieces + j]]
         for i in range(len(config["prompts"]))
     }
-    reply = [None]
-    if rank == 0:
-        exchange(
-            links["write"],
-            {"id": 1, "rows": [all_rows[i] for i in range(len(all_rows))]},
-        )
-        print("PHASE grading", flush=True)
-    if config.get("evaluate"):
-        dist.barrier()
-        dist.destroy_process_group()
-        return
-    if rank == 0:
-        for _ in range(540):
-            msg = exchange(links["read"])
-            if msg["id"] in (2, -2):
-                reply[0] = msg
-                break
-            time.sleep(3)
-    dist.broadcast_object_list(reply, src=0)
-    msg = reply[0]
-    if not msg or msg["id"] != 2:
-        raise RuntimeError("no verified rewards")
+    return [all_rows[i] for i in range(len(all_rows))]
+
+
+def update(pair, all_rows, msg, state, rank, size):
     examples = []
     for i, rewards in enumerate(msg["rewards"]):
         assert len(rewards) == 12 and set(rewards) <= {0, 1}
@@ -200,15 +171,77 @@ def main():
     work = examples[rank::size]
     traces = [(torch.tensor(row["ids"]), torch.tensor(row["old"])) for row, _ in work]
     print("TRAIN", rank, len(work), len(examples) // 12, flush=True)
-    metrics = train(pair[1], traces, None, rank, size, {}, local_adv=[a for _, a in work])
+    metrics = train(
+        pair[1], traces, None, rank, size, state, local_adv=[a for _, a in work]
+    )
     print("UPDATE", rank, metrics["norm"], metrics["delta"], flush=True)
+    return metrics
+
+
+def main():
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("gloo", timeout=timedelta(minutes=55))
+    rank, size = dist.get_rank(), dist.get_world_size()
+    config = json.loads(Path("training.json").read_text())
+    links = json.loads(Path("channel.read.json").read_text())
+    assert size == len(links["parts"]) and torch.version.hip
+    probe = torch.tensor(rank + 1, dtype=torch.long)
+    dist.all_reduce(probe)
+    assert probe.item() == size * (size + 1) // 2
+    pair = load(config.get("author_role", "solver"))
+    if rank == 0:
+        print("READY", size, flush=True)
+    state = {}
+    steps = config.get("steps", 1)
+    for step in range(steps):
+        rows = generate(pair, config, links, rank, size)
+        phase = 2 * step + 1
+        if rank == 0:
+            exchange(links["write"], {"id": phase, "rows": rows})
+            print("PHASE grading", phase, flush=True)
+        if config.get("evaluate"):
+            dist.barrier()
+            dist.destroy_process_group()
+            return
+        reply = [None]
+        if rank == 0:
+            for _ in range(540):
+                msg = exchange(links["read"])
+                if msg["id"] in (phase + 1, -2):
+                    reply[0] = msg
+                    break
+                time.sleep(3)
+        dist.broadcast_object_list(reply, src=0)
+        msg = reply[0]
+        if not msg or msg["id"] != phase + 1:
+            raise RuntimeError("no verified rewards")
+        metrics = update(pair, rows, msg, state, rank, size)
+        metrics["optimizer_step"] = int(
+            next(iter(state["optim"].state.values()))["step"].item()
+        )
+        assert metrics["optimizer_step"] == step + 1
+        if step + 1 < steps:
+            records = [None] * size
+            dist.all_gather_object(records, metrics)
+            if rank == 0:
+                exchange(links["write"], {"id": phase + 1, "metrics": records})
+                for _ in range(900):
+                    nxt = exchange(links["read"])
+                    if nxt["id"] in (phase + 2, -2):
+                        reply[0] = nxt
+                        break
+                    time.sleep(3)
+            dist.broadcast_object_list(reply, src=0)
+            if reply[0]["id"] != phase + 2:
+                raise RuntimeError("missing next batch")
+            config.update(prompts=reply[0]["prompts"], seed=reply[0]["seed"])
     dist.barrier()
     shard = checkpoint(pair[1], links["parts"][rank], rank, size)
     print("SAVED", rank, shard["bytes"], flush=True)
     result = [None] * size
     dist.all_gather_object(result, {"metrics": metrics, "shard": shard})
     if rank == 0:
-        exchange(links["write"], {"id": 2, "rows": result})
+        exchange(links["write"], {"id": 2 * steps, "rows": result})
         print("FINISH", size, flush=True)
     dist.destroy_process_group()
 

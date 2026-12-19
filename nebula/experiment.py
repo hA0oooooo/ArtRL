@@ -6,31 +6,21 @@ from pathlib import Path
 import re
 import time
 
-from check import ROOT, settings
+from check import settings
+from scripts.inband_eval.prepare import solve_prompt, source
 from launch import Channel
 
 SEEDS = {"polynomial": "mathematics_20260606_172606_003", "pagerank": "mathematics_20260604_193356_003"}
 
 
 def task(name):
-    data = ROOT / settings()["ART_DATA"]
-    (mix,) = (data / "prepared/mixes").glob("*/mix.jsonl")
-    pkg = mix.parent / "sources/calibforge-partial/tasks" / SEEDS[name]
+    pkg = source() / SEEDS[name]
     return dict(
         name=name,
         pkg=pkg,
         instruction=(pkg / "instruction.md").read_text(),
         code=(pkg / f"environment/files/{name}.py").read_text(),
         tests=(pkg / "tests/test_outputs.py").read_text(),
-    )
-
-
-def solve_prompt(t):
-    return (
-        "You are fixing a Python file in an isolated terminal. The single available action overwrites "
-        f"/app/{t['name']}.py. Submit the entire replacement file including imports in a single python "
-        "code block, no prose. Keep all public functions and omit demonstrations. Be concise.\n"
-        f"Task:\n{t['instruction']}\n\nExisting file:\n{t['code']}"
     )
 
 
@@ -99,7 +89,26 @@ class Grader:
             for p in env.rglob("*")
             if p.is_file() and p.name != "Dockerfile"
         }
-        builder = RockSandbox("", dockerfile=(env / "Dockerfile").read_text(), build_context=context)
+        recipe = (env / "Dockerfile").read_text()
+        if os.environ.get("ART_VERIFIER_IMAGE"):
+            # Offline Python subset only. Retain each task's workspace and test scripts.
+            steps = [
+                line
+                for line in recipe.splitlines()
+                if line.startswith(
+                    ("COPY files/", "RUN mkdir ", "RUN bash /app/setup_tests.sh")
+                )
+            ]
+            if not any(line.startswith("COPY files/") for line in steps):
+                raise ValueError("unsupported Python workspace")
+            recipe = (
+                "FROM "
+                + os.environ["ART_VERIFIER_IMAGE"]
+                + "\n"
+                + "\n".join(steps)
+                + "\n"
+            )
+        builder = RockSandbox("", dockerfile=recipe, build_context=context)
         self.images[t["name"]] = await builder.build()
         return self.images[t["name"]]
 
@@ -324,24 +333,6 @@ async def run(policy, grader, fixed=None):
 
 
 if __name__ == "__main__":
-    import argparse
-    import asyncio
-    from rock_host import host
+    from scripts.paired_rewrite.run import main
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("run")
-    parser.add_argument("--fixed", type=Path, metavar="REVISION", help="train on the original prompt")
-    args = parser.parse_args()
-    if not re.fullmatch(r"\d{10}-[0-9a-f]{8}", args.run):
-        parser.error("expected the run identifier printed by launch.py")
-    cfg = settings()
-    policy = Policy(args.run, ROOT / cfg["ART_DATA"] / "results" / args.run)
-    if not policy.channel.get().get("ready"):
-        parser.error("wait for READY on the new GPU worker before starting")
-    try:
-        policy.output.mkdir(mode=0o700, parents=True)
-        with host() as endpoint:
-            os.environ["TT_ROCK_DOCKER_HOST"] = endpoint
-            asyncio.run(run(policy, Grader(), args.fixed))
-    finally:
-        policy.close()
+    main()

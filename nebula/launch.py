@@ -81,6 +81,8 @@ def package(cfg, channel, work, fixed, cards=2, panel=False, training=None):
     shutil.copyfile(ROOT / "backbone/torchtitan/rl/__init__.py", work / "backbone/torchtitan/rl/__init__.py")
     model = training["prefix"] if training and training.get("evaluate") else cfg["ART_MODEL_KEY"]
     manifests = {"channel": channel.links(), "solver": channel.model_files(model)}
+    if training and training.get("author_role"):
+        manifests[training["author_role"]] = manifests.pop("solver")
     if training:
         shutil.copyfile(ROOT / "nebula/batch.py", work / "batch.py")
         (work / "training.json").write_text(json.dumps(training))

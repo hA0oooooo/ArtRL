@@ -3,14 +3,15 @@
 import asyncio
 import hashlib
 import json
-import os
 import re
 import threading
 import tomllib
 from contextlib import AsyncExitStack
 from pathlib import Path
 
-from experiment import ROOT, Policy, api_response, count, save, settings
+from experiment import Policy, api_response, count, save
+from scripts import ROOT
+from scripts.inband_eval.prepare import source as task_source
 
 from harness.sandbox.rock import RockSandbox
 
@@ -633,10 +634,9 @@ def summarize(root, arms="ABC"):
 async def run(panel, ids, reuse=None):
     from experiment import Grader
 
-    data = ROOT / settings()["ART_DATA"]
-    (mix,) = (data / "prepared/mixes").glob("*/mix.jsonl")
+    base = task_source()
     for name in ids:
-        pkg = mix.parent / "sources/calibforge-partial/tasks" / name
+        pkg = base / name
         root = panel.output / name
         image = await Grader().image({"name": name, "pkg": pkg})
         if reuse:
@@ -654,33 +654,6 @@ async def run(panel, ids, reuse=None):
 
 
 if __name__ == "__main__":
-    import argparse
+    from scripts.shell_compare.run import main
 
-    from rock_host import host
-
-    parser = argparse.ArgumentParser(description="Screen in order and compare on the first saturated seed")
-    parser.add_argument(
-        "--direct", action="store_true", help="Text-only author and isolated verifier protocol"
-    )
-    parser.add_argument(
-        "--instruction-only",
-        action="store_true",
-        help="27B only: keep the parent tests and solution when simplifying",
-    )
-    parser.add_argument("--reuse", help="Reuse an earlier run’s seed screen and unmodified retest")
-    parser.add_argument("worker", help="run id from launch.py --panel")
-    parser.add_argument("ids", nargs="+", help="offline CalibForge package names")
-    parser.add_argument("--rsi", type=Path, default=ROOT.parent / "Harbor-RSI")
-    args = parser.parse_args()
-    panel = Panel(
-        args.worker,
-        ROOT / settings()["ART_DATA"] / "results" / args.worker,
-        direct=args.direct or args.instruction_only,
-        instruction_only=args.instruction_only,
-    )
-    try:
-        with host(args.rsi) as endpoint:
-            os.environ["TT_ROCK_DOCKER_HOST"] = endpoint
-            asyncio.run(run(panel, args.ids, args.reuse))
-    finally:
-        panel.close()
+    main()
