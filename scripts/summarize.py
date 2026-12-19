@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 
-from scripts.paths import BATCH, INDEX, OUTPUT, PANEL as panel, TRAIN as train, require_new_batch
+from scripts.paths import BATCH, INDEX, PANEL as panel, TRAIN as train, require_new_batch
 
 
 def read(p):
@@ -220,7 +220,7 @@ def training_metrics(write=False):
 
 
 def batch_index(write=False):
-    """Only relative input names, digests and aggregate counts may leave the archive."""
+    """Include only relative input names, digests and aggregate counts."""
     rounds = panel_metrics(write)
     paired = training_metrics(write)
     plans = sorted([*panel.glob("*/inputs.json"), *panel.glob("*/ids.json")])
@@ -246,10 +246,9 @@ if __name__ == "__main__":
         require_new_batch()
     index = batch_index(args.write)
     if args.write:
-        path = OUTPUT / "archive" / BATCH / "index.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(index, indent=2) + "\n")
-    else:
-        if INDEX.is_file() and index != read(INDEX):
-            raise ValueError("published batch index differs from the local results")
+        with INDEX.open("x") as stream:
+            json.dump(index, stream, indent=2)
+            stream.write("\n")
+    elif INDEX.is_file() and index != read(INDEX):
+        raise ValueError("published batch index differs from the local results")
     print(index["solver_rl"])

@@ -15,5 +15,5 @@ TRAIN = OUTPUT / "solver_rl" / BATCH
 
 
 def require_new_batch():
-    if INDEX.is_file() or (OUTPUT / "archive" / BATCH / "SHA256SUMS").exists():
+    if INDEX.is_file():
         raise SystemExit("Frozen batch. Set ART_BATCH to a separate working batch name.")

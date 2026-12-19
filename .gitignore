@@ -99,10 +99,9 @@ xdl_config_*.json*
 /nebula/stage/
 
 # Local experiment data when ART_DATA points inside this checkout
-/ArtRL-data/
 /results/
 /checkpoints/
 /prepared/
 
-# Private experiment inputs, traces, checkpoints and frozen archives
+# Private experiment inputs, traces and checkpoints
 /output/

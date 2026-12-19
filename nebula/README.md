@@ -10,13 +10,14 @@
 | 双卡改题对照 | [运行](../scripts/paired_rewrite/run.py) | `output/paired_rewrite/<run>/` |
 | 四卡多轮 shell | [运行](../scripts/shell_compare/run.py) | `output/shell_compare/<run>/` |
 
-##### 扩展约定
+##### 目录和批次
 
-新实验使用 `scripts/<实验名>/run.py` 作为入口，复用星云和判分模块。用 `output/<实验名>/<批次>/` 保存自制输入、原始回执、逐条判分、失败原因、汇总及需要保留的权重。跨实验共用的证据和清单放入 `output/archive/<批次>/`。公开数据可独立重建，缓存由 `ART_DATA` 定位，实验脚本不会把结果写回缓存
+- `data/` 放公开数据，由 `ART_DATA` 指定。私有配置只放在本地 `.env`
+- 新实验在 `scripts/<实验名>/run.py` 实现，复用 `nebula/` 的公共逻辑。自制输入、回执、轨迹、报表和权重放在 `output/<实验名>/<批次>/`
+- 两轮改题和训练对照共用 `ART_BATCH`。完成后执行 `python -B -m scripts.summarize --write`，在两组实验目录生成五份报表，并将可分享的摘要写入 `scripts/batches/<批次>.json`。已有摘要的批次只读，新实验改用新的批次名
+- Git 管理代码、配置样例、[选题表](../scripts/inband_eval/tasks.tsv) 和汇总索引。数据与实验原件留在本机
 
-新增同类批次时保留原批次的选题顺序和随机种子。若改用另一组题，另外保存其选题表和构建参数。完成判分后，`python -B -m scripts.summarize --write` 为新批次生成五份本地报表和 `output/archive/<批次>/index.json`。核对内容后只将可分享的批次索引放在 `scripts/batches/<批次>.json`。已有索引或已冻结清单的批次禁止通过新实验入口写入
-
-##### 2026-12-19 冻结结果
+##### 2026-12-19 实验结果
 
 [公开批次索引](../scripts/batches/2026-12-19.json) 收录六份输入清单的 SHA-256、各轮改题统计与训练前后配对结果。星云 MI308X 完成 35 个 GPU 作业。ROCK 配额不足，判分使用 Colima 的 Linux ARM64 Python 3.12 离线容器。64 题中 19 题缺少有效执行对照，1 题超时，44 题取得完整评分。31 题全错，13 题有对有错。选全部 31 道全错题和 3 道混合题做两轮评测，所有触发改写的题目均为改易，未覆盖改难
 
@@ -28,29 +29,19 @@
 
 5 份通过验收的改写复测均为 0/12。另行开展的题面改写训练中，27B 连续两次改写同一道 HMM 题，均未产生混合组。两个训练组都只用了两道题的有效轨迹，最终 8 个权重分片逐一同哈希。训练题通过数由基座的 14/96 变为两组各 16/96，留出题由 6/95 变为各 10/95。一份提交超过容器内存上限，按配对交集排除。两组间未观察到改题收益
 
-##### 离线复核和归档
+##### 离线复核
 
-- `ART_DATA` 只指向公开数据缓存。实验按 `ART_BATCH` 隔离，默认读取 `2026-12-19`。新作业必须指定单独的批次名。三个独立旧实验继续使用自动生成的 run 编号
-- Git 可分享代码、[选题表](../scripts/inband_eval/tasks.tsv)、本页和空白配置。选题表只记录公开题号、文件名、接口、组别和次序。用公开题包即可重建两份 inputs.json 和四份 ids.json，无需分发题面、测试或模型回答
-- 本地原件在 Git 忽略的 `output/` 下。以后外部归档请整体保存 `output/`，包括两个实验的全部批次、各自的自制题目、轨迹、审核记录、评分、权重及 `output/archive/2026-12-19/`。保存当前代码版本或对应补丁，单独管理私有连接配置，不随材料发布
-- 冻结归档包含原 README、作业回执 jobs.csv、旧版 summarize.py、原补丁 ArtRL.patch、原 SHA256SUMS 和独立的当期数据快照。两个旧目录名是指向同批实验原件的相对链接，迁移时保留链接和三目录的相对位置。原清单共 18,019 项，SHA256SUMS 文件自身的 SHA-256 为 `b4722fde77cacf60bca9d8fd8ee65755bdec872c89e8f75a50294532516c4e2d`
-- 原补丁基于 `e2cd315200e1bbce1cbc137874899b8ef563b5c4`，只用于恢复运行当时的代码。汇总使用当前 [离线脚本](../scripts/summarize.py)，旧版脚本保留作证据。仅有 Git 副本时可以重建样本和运行方法，原回答、作业回执、训练权重及精确历史分数须从私有归档恢复
-- 本批次两个 checkpoint 含推理权重和分词器，未保存 AdamW 状态。新训练由控制端把权重写入 OSS，另需按各组 batch.json 的 config.prefix 下载到该组 checkpoint/，并与 update.json 中的 shard.sha256 核对后再归档
-
-仅有代码和预处理后的公开 CalibForge 缓存时，以下命令用 Python 标准库重新生成 64 道题的输入和 4 份分组清单，在内存中与公开摘要核对。无需私有归档、GPU 或 API 凭据
-
-```bash
-ART_BATCH=2026-12-19 python -B -m scripts.inband_eval.prepare --public
-```
-
-已有私有归档时，以下命令只读核验。汇总逐字节比较 screen.csv、decisions.csv、summary.csv、updates.csv 和 paired.csv。公开数据缓存缺失时也可直接使用归档快照
+在仓库根目录执行。只需公开数据就能校验题包并重建 64 道题的输入和四份分组清单。后两条命令使用 `output/` 下的实验结果，核对六份输入和五份报表
 
 ```bash
 export ART_BATCH=2026-12-19
+python -B nebula/check.py
+python -B -m scripts.inband_eval.prepare --public
+python -B -m scripts.inband_eval.prepare
 python -B -m scripts.summarize
-ART_DATA=output/archive/$ART_BATCH python -B -m scripts.inband_eval.prepare
-python -B -m scripts.verify
 ```
+
+本批次两组 checkpoint 含推理权重和分词器，未保存 AdamW 状态。新训练的权重写在 OSS，按各组 `batch.json` 的 `config.prefix` 下载到组内 `checkpoint/`，再核对 `update.json` 中的 `shard.sha256`
 
 ##### 准备控制端
 
@@ -67,7 +58,7 @@ test -f .env || cp .env.example .env
 
 | 配置 | 用途 |
 | --- | --- |
-| ART_DATA | 公开数据缓存，默认 `../ArtRL-data` |
+| ART_DATA | 公开数据缓存，默认 `data` |
 | ART_AMD_QUEUES、ART_AMD_QUEUE | 允许的 `队列名:项目名` 列表，以逗号分隔，以及其中一个默认队列名。需要已登录的 nebula-cli |
 | ART_ROCM_IMAGE、ART_ROCM_MIRROR | 可访问的 MI308X PyTorch ROCm 镜像，已验证环境为 Python 3.13、PyTorch 2.13、ROCm 10。可选的无凭据 Python 镜像地址 |
 | ART_OSS_BUCKET、ART_OUTPUT_KEY | 桶名及可读写输出前缀。桶内前缀不带协议或桶名。控制端使用 ossutil 默认配置签名 |
@@ -77,7 +68,7 @@ test -f .env || cp .env.example .env
 ROCK 需要 Docker CLI。已有私有隧道可导出 `TT_ROCK_DOCKER_HOST=unix:///path/to/docker.sock`。否则安装 rockcli 和 OpenSSH，按 [rock_host.py](rock_host.py) 配置环境变量 ROCK_API_KEY 或 ART_ROCK_KEY_FILE，并在相邻的 Harbor-RSI 仓库准备 `config/exps/rock-harbor-v2.json` 与 `scripts/rock/ssh_transport.py`。自动创建的主机由控制端回收，已有隧道归调用者管理
 
 ```bash
-export ART_DATA=../ArtRL-data
+export ART_DATA=data
 export ART_ROCK_CPUS=16 ART_ROCK_MEMORY_GIB=42 ART_ROCK_DISK_GIB=70
 python -B nebula/resources.py
 ```
@@ -96,9 +87,6 @@ python -B evolve/preprocessing.py build --config evolve/seeds.json --out "$ART_D
   python -B -m tmax.prepare_tb2_1_data --tasks-root harborframework/terminal-bench-2.1 --out tb2_1_eval.jsonl
 )
 python -B nebula/check.py
-
-# 已有原始缓存清单时核验文件字节
-if [ -f "$ART_DATA/SHA256SUMS" ]; then python -B -m scripts.verify "$ART_DATA"; fi
 
 # 可选，访问 OSS 核验权重
 python -B nebula/check.py --oss
