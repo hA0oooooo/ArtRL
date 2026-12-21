@@ -1036,9 +1036,15 @@ def _sandbox_wait_settings() -> dict:
     }
 
 
-def _codex_env(sd: layout.SessionDir) -> dict:
+def _codex_env(sd: layout.SessionDir, *, frozen_author: bool = False) -> dict:
     env = _harness_env()
     env["CODEX_HOME"] = str(sd.codex_home)
+    if frozen_author:
+        # The loopback author has no upstream credentials.
+        for key in ("SYNTH_ENV_FILE", "SYNTH_KEY_FILE", "SYNTH_API_KEY", "SYNTH_API_BASE", "OPENAI_BASE_URL"):
+            env.pop(key, None)
+        env["OPENAI_API_KEY"] = "local"
+        return env
     if ACCOUNT_HOME:
         auth = Path(ACCOUNT_HOME).resolve() / "auth.json"
         if not auth.is_file():
@@ -1144,22 +1150,37 @@ def _session_cmd(run: SessionRun, cwd: Path, *, resume: str | None) -> list[str]
 
 
 def _codex_cmd(
-    cwd: Path, model: str, resume: str | None = None, *, local: bool | None = None
+    cwd: Path, model: str, resume: str | None = None, *, local: bool | None = None, read_only: bool = False
 ) -> list[str]:
     # Called without an argument when the run has one harness, so the
     # run-wide default (and a test's stand-in for it) applies.
     cmd = [str(_codex_bin() if local is None else _codex_bin(local)), "exec"]
     if resume:
         cmd += ["resume", resume]
-    cmd += [
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--skip-git-repo-check",
-    ]
-    for override in _provider_overrides(local) + [
-        f"model_reasoning_effort={CODEX_EFFORT}"
-    ]:
+    if read_only:
+        cmd += ["--sandbox", "read-only", "--ignore-user-config", "--ephemeral",
+                "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.hooks=false",
+                "-c", 'shell_environment_policy.inherit="none"', "-c", "project_doc_max_bytes=0"]
+    else:
+        cmd += ["--dangerously-bypass-approvals-and-sandbox"]
+    cmd += ["--skip-git-repo-check"]
+    overrides = _provider_overrides(local)
+    if read_only:
+        overrides.append("web_search=disabled")
+    if model == "Qwen3.8-27B":
+        from urllib.parse import urlsplit
+
+        url = os.environ.get("EVOLVE_QWEN_AUTHOR_URL", "")
+        endpoint = urlsplit(url)
+        if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1"
+                or not endpoint.port or endpoint.path != "/v1" or endpoint.username is not None
+                or endpoint.query or endpoint.fragment or "model_provider=oai" not in overrides):
+            raise ValueError("the frozen author requires its local Responses endpoint")
+        overrides = [x for x in overrides if not x.startswith("model_providers.oai.base_url=")]
+        overrides.append("model_providers.oai.base_url=" + url)
+    for override in overrides + [f"model_reasoning_effort={CODEX_EFFORT}"]:
         cmd += ["-c", override]
-    if ACCOUNT_HOME:
+    if ACCOUNT_HOME and not read_only:
         # Use the account's authentication, but never its personal configuration.
         cmd += [
             "--ignore-user-config",
@@ -1601,7 +1622,12 @@ class CodexAgent:
             raise ValueError(
                 "account authentication currently requires the exec driver"
             )
-        env = _codex_env(sd)
+        if run.meta["model"] == "Qwen3.8-27B":
+            if CODEX_DRIVER != "exec":
+                raise ValueError("the frozen author requires the exec driver")
+            env = _codex_env(sd, frozen_author=True)
+        else:
+            env = _codex_env(sd)
         # None unless the session records a harness (the local harness):
         # then the run-wide default applies.
         local = run.meta["harness"] == "local" if "harness" in run.meta else None

@@ -36,7 +36,7 @@ test -x "$TRL_VENV/bin/python"
 test -s "$TRL_MODEL/config.json"
 test -s "$TRL_BASE/data/mix/live.jsonl"
 test -s "$SWE_TB2_VAL_DATA"
-test "${SWE_VAL_SAMPLES:-0}" -eq 89
+test "${SWE_VAL_SAMPLES:-0}" -eq "$(grep -c . "$SWE_TB2_VAL_DATA")"
 test "${SWE_TB2_VAL_K:-0}" -eq 5
 test "${SWE_NUM_EVAL_GENERATORS:-0}" -eq 1
 test "${SWE_EVAL_GEN_DP:-0}" -eq 1
@@ -52,8 +52,7 @@ if art_rl_rewriter_needs_synth; then
 fi
 test -x "$TRL_BASE/bin/codex"
 test -x "$TRL_BASE/bin/jq"
-[ -f "$HOME/.config/daytona/env" ] && . "$HOME/.config/daytona/env"
-: "${DAYTONA_API_KEY:?set DAYTONA_API_KEY or configure ~/.config/daytona/env}"
+art_rl_require_sandbox
 EVO=$TRL_TT/evolve
 UNIT_SUFFIX=$(art_rl_unit_suffix "$TRL_BASE")
 TRAIN_UNIT=train-$UNIT_SUFFIX
@@ -95,7 +94,7 @@ for unit in "$TRAIN_UNIT" "$EVOLVE_UNIT"; do
     fi
 done
 [ "$SYSTEMD" = 1 ] || echo "no systemd user session: trainer and loop start detached (setsid); launcher log $TRAIN_LOG"
-echo "root=$TRL_BASE profile=$TRL_PROFILE GPUs=$RL_GPUS TB=89x5 interval=$SWE_VAL_INTERVAL"
+echo "root=$TRL_BASE profile=$TRL_PROFILE GPUs=$RL_GPUS TB=${SWE_VAL_SAMPLES}x5 interval=$SWE_VAL_INTERVAL"
 echo "trainer: $TRL_BASE/runs/latest/stdout.log"
 echo "evolution: $TRL_BASE/evolution/loop.log"
 if [ "$MODE" = --dry-run ]; then

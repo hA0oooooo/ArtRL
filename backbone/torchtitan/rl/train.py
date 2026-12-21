@@ -121,6 +121,9 @@ class PerHostProvisioner:
                 os.environ["RL_GPU_INDEX"] = visible[0]
             else:
                 os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(visible)
+                # vLLM on ROCm mirrors the parent mask before the actor takes its slice.
+                if os.environ.get("ART_ROCM_OVERLAY"):
+                    os.environ["HIP_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
             # TODO: Remove once Monarch/PyTorch fixes concurrent import during
             # unpickling. Messages can reference torch and TorchStore's storage
             # volume, so load both here, before concurrent unpickling starts.

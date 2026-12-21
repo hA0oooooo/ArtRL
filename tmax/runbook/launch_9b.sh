@@ -95,16 +95,13 @@ if [ -n "${RL_RESUME_DUMP:-}" ]; then
     exit 2
 fi
 
-# Credentials come from outside the repo. On our box this file exports
-# DAYTONA_API_KEY (and DAYTONA_API_URL / DAYTONA_TARGET if you use them).
-[ -f "$HOME/.config/daytona/env" ] && . "$HOME/.config/daytona/env"
-if [ -z "${DAYTONA_API_KEY:-}" ]; then
-    echo "[launch] DAYTONA_API_KEY is not set. Every rollout needs a sandbox;" >&2
-    echo "[launch] without it the run boots and then fails every single one." >&2
-    exit 2
-fi
+art_rl_require_sandbox
 
-. "$TRL_VENV/bin/activate"
+if [ -f "$TRL_VENV/bin/activate" ]; then
+    . "$TRL_VENV/bin/activate"
+else
+    export PATH="$TRL_VENV/bin:$PATH"
+fi
 # FlashInfer and the vLLM kernels compile at first use with CUDA_HOME's nvcc, else
 # the first nvcc on PATH, against the headers next to it; CCCL refuses an nvcc
 # whose major.minor differs from those headers' cudart. Neither fallback is safe
@@ -119,7 +116,7 @@ _cuda_ok() {  # dir: its nvcc and its cudart headers are one major.minor
     [ -n "$nvcc" ] && [ -n "$hdr" ] && [ "$nvcc" = "$((hdr / 1000)).$((hdr % 1000 / 10))" ]
 }
 if [ -z "${CUDA_HOME:-}" ]; then
-    _venv_cuda=$(ls -d "$TRL_VENV"/lib/python3*/site-packages/nvidia/cu13 2>/dev/null | head -1)
+    _venv_cuda=$(ls -d "$TRL_VENV"/lib/python3*/site-packages/nvidia/cu13 2>/dev/null | head -1 || true)
     if [ -n "$_venv_cuda" ] && _cuda_ok "$_venv_cuda"; then
         export CUDA_HOME=$_venv_cuda
     else
@@ -140,7 +137,7 @@ cd "$TRL_TT"
 # launch leaves nothing behind.
 [ -d "$TRL_TT/backbone/torchtitan/core/torchtitan" ] \
     || { echo "[launch] missing core TorchTitan at $TRL_TT/backbone/torchtitan/core/torchtitan" >&2; exit 2; }
-export PYTHONPATH=$TRL_TT:$TRL_TT/backbone/torchtitan/core
+export PYTHONPATH=${ART_ROCM_OVERLAY:+$ART_ROCM_OVERLAY:}$TRL_TT:$TRL_TT/backbone/torchtitan/core
 
 # Trainer fp32 lm_head matmuls use TF32 by default in this 9B recipe.
 # Explicit SWE_LMHEAD_TF32=0 retains full fp32 input precision.
@@ -294,8 +291,11 @@ fi
 # launch.json says what this run was given; inputs/mix.jsonl IS what it read
 # (the same inode as the served version, so a later publish cannot change it);
 # runs/latest points here; experiment.json is written once per root.
-TT_COMMIT=$(git -C "$TRL_TT" rev-parse --short HEAD)
-if [ -n "$(git -C "$TRL_TT" status --porcelain --untracked-files=no)" ]; then
+TT_COMMIT=${ART_PACKAGE_VERSION:-}
+if [ -z "$TT_COMMIT" ]; then
+    TT_COMMIT=$(git -C "$TRL_TT" rev-parse --short HEAD)
+fi
+if [ -z "${ART_PACKAGE_VERSION:-}" ] && [ -n "$(git -C "$TRL_TT" status --porcelain --untracked-files=no)" ]; then
     # A commit that does not describe the files is worse than none: say so,
     # and keep the difference itself. "-dirty" alone says the run cannot be
     # reproduced from the commit; launch.diff is what makes it reproducible.

@@ -85,7 +85,7 @@ umask 077
 env | python3 -c '
 import sys
 keep = ("PATH", "HOME", "LANG", "LC_", "SYNTH_", "TRL_", "PYTHONPATH", "SWE_", "TMAX_",
-        "TT_DAYTONA_", "DAYTONA_", "OPENAI_", "CODEX_", "EVOLVE_", "ANTHROPIC_", "TOOL_",
+        "TT_DAYTONA_", "TT_ROCK_DOCKER_HOST", "TT_SANDBOX_BACKEND", "DAYTONA_", "OPENAI_", "CODEX_", "EVOLVE_", "ANTHROPIC_", "TOOL_",
         "http_proxy", "https_proxy", "no_proxy", "all_proxy",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY")
 for line in sys.stdin.read().split("\n"):

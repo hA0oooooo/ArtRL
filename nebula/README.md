@@ -1,6 +1,78 @@
-##### ArtRL 实验入口
+##### Figure 7d 独立对照
 
-本 fork 的实验脚本位于 [scripts](../scripts)，星云提交、模型加载、判分和作业通信由 [nebula](.) 提供。以下命令均从仓库根目录执行。实验使用单文件 Python 提交，9B 负责解题，27B 只改题。复现范围为两轮改题和两步 DPPO，没有完成论文 Figure 7d 的 300 步训练或完整 TB2.1 评测
+入口在 [scripts/paper](../scripts/paper)，从仓库根目录执行。沿用 [作者的 9B 配置](../tmax/runbook/recipes/qwen35_9b.env) 和 [原生训练器](../backbone/torchtitan/rl/train.py)，取论文 Figure 7d 的第 300 步作为比较点。发布脚本默认 400 步。使用上游单机 8 卡布局，训练占 4 卡、生成占 3 卡、验证占 1 卡，计算资源和并发与论文的 16 机布局不同
+
+| 组别 | 9B Solver | 改题与验收 |
+| --- | --- | --- |
+| `base` | 原始权重，仅评测 | 不改题 |
+| `fixed` | 固定题 DPPO | 关闭热更新和改题信号 |
+| `codex` | 在线 DPPO | Codex 负责改题、修复和独立盲审 |
+| `qwen27b` | 在线 DPPO | 冻结 Qwen3.8-27B 改题，续写沿用原作者，独立盲审交给 Codex |
+
+训练每步 32 组，每组 12 条轨迹，使用 DPPO、`prompt_mean`、阈值 0.1、学习率 1.5e-6。保留原来的 Terminus-2 多轮交互、题目文件、原生判分、教师记忆、双向改题和验收流程。使用 Codex 替换 Claude，模型名称和推理强度由本地配置决定。27B 的本地 Responses 服务是本 fork 的适配，公开仓库未给出作者完全相同的服务配置
+
+[审核名单](../scripts/paper/reviewed.tsv) 固定 143 / 1235 道 CalibForge 训练题及 46 / 89 道 TB2.1 评测题。逐行校验原始数据和顺序，只挂载名单内的任务源。三个训练组从相同的种子开始。每 25 步评测一次，每题 5 次。每轮应有 230 个结果，报告时另列缺测和基础设施错误。只比较同一名单、同一判分协议下的结果。不能拿这组 avg@5 与论文 89 题的数值直接作差。附录 F 的 InBand-Eval 需要真实训练轨迹与停滞题，不能用旧版简化样本替代
+
+```bash
+batch=output/paper/20261221
+python -B -m scripts.paper.prepare "$batch"
+for arm in base fixed codex qwen27b; do
+  python -B -m scripts.paper.run "$batch" "$arm" --model "$SOLVER_DIR" --dry-run
+done
+```
+
+`SOLVER_DIR` 指向 Qwen3.5-9B 的 Hugging Face 目录。预演只读取配置，临时运行目录自动清理。首次准备还需要本机 `codex`、`jq` 和下文介绍的原始数据。跨机器时应在目标机重新生成输入和工具链接。Linux 使用 PATH 中的工具，若已缓存 `.venv/linux-tools/` 则优先使用其中的 Linux 可执行文件。当前准备的是 npm 包 `@openai/codex@0.155.1-linux-x64` 中的 codex 与 rg，以及 jq 官方的 `jq-1.7.1/jq-linux-amd64`，下载后分别按 npm integrity 与 jq 发布校验清单核验。勿把 Mac 二进制或宿主机的配置目录复制进训练环境
+
+```bash
+python -B -m scripts.paper.worker_check "$batch" --queue "$QUEUE" --stage platform
+python -B -m scripts.paper.worker_check "$batch" --queue "$QUEUE" --stage setup
+python -B -m scripts.paper.worker_check "$batch" --queue "$QUEUE" --stage author --tp 8
+python -B -m scripts.paper.worker_check "$batch" --status
+```
+
+前三条命令分别提交有时限的星云环境检查，先核验前一步的日志再继续。最后一条只核验回执。`setup` 在原版控制器完成初始化后、首次 rollout 前停止，成功标识为 `ART_SETUP`。`author` 验证本地模型的流式 Responses 工具调用，成功标识为 `ART_AUTHOR`。调度器显示成功仍需核对标识。这些作业都不产生训练分数
+
+星云 MI308X 的临时环境使用 `amdsmi==27.2.0`，对指定 ROCm 镜像的 vLLM 0.27.0+rocm1000 通过 [运行时适配](../scripts/paper/rocm_overlay.py) 读取 PyTorch 检测到的芯片架构和设备名。此改动只写入当前作业的 `rocm/`。原生 Hopper 生成器在 MI308X 上无法识别 FlashAttention 版本，指定该目录时改用[上游支持的 vLLM 原生生成器](../tmax/runbook/REPRO_9B.md)，训练算法与采样设置保持一致。单独使用训练节点入口时，将 `ART_ROCM_OVERLAY` 设为这个目录的绝对路径
+
+##### 星云基线评测
+
+按下文配置 ROCK。首次打包自动从 Docker 官方 Debian 12 amd64 软件包提取 `docker-ce-cli` 27.5.1，校验后缓存到 `.venv/linux-docker-cli`。控制进程需保持运行，任务结束后自动回收沙箱和临时对象
+
+```bash
+export ART_ROCK_CPUS=16 ART_ROCK_MEMORY_GIB=42 ART_ROCK_DISK_GIB=70
+python -B -m scripts.paper.worker_check "$batch" --queue "$QUEUE" --stage base
+```
+
+星云从 OSS 读取模型，临时盘承载推理和轨迹写入。Mac 用作业日志里的临时公钥将 ROCK 连接信息加密传给该节点。只有连接进程收到 ROCK 凭据。任务容器只获得各自的工作环境。基线使用 [eval.sh](../tmax/runbook/eval.sh) 原生验证，4 个生成器共享 14 路并发。输出经 OSS 回到 `$batch/base/`，检查 `trainer/validation_traces/step-0/` 的摘要、索引及逐次记录。缺少判分时保留诊断文件，不作为基线分数
+
+##### 星云固定题训练
+
+固定题训练在启动前校验基线的 46 × 5 条判分记录。复现本批低并发对照时，沿用上面的 `batch` 和 ROCK 资源设置，在基线验收通过后执行
+
+```bash
+printf '%s\n' '{"train":10,"eval":4}' > "$batch/concurrency.json"
+python -B -m scripts.paper.worker_check "$batch" --queue "$QUEUE" --stage fixed
+```
+
+三个训练组共用这份配置，训练 10 路并发、评测 4 路并发。未提供该文件时沿用上游单机的 89 路训练与 14 路评测。并发会影响样本到达顺序，每步分组、采样数、验证间隔和评分标准保持不变
+
+训练节点执行原始 `launch_9b.sh`，读同一份审核过的 `train.jsonl`，只禁用改题、数据热更新和外部观测服务。临时盘上的完整原生 DCP 按 1 GiB 分片交替同步到 `$ART_OUTPUT_KEY/paper/<批次>/fixed/<作业名>/{0,1}/`。只同步写完 `.metadata` 的断点，分片完成后才发布 `manifest.json`
+
+作业因时间或资源中断且已有远程断点时，在同一命令末尾添加 `--resume fixed-job`，名称取自当前批次 `checks/` 下对应回执的文件名，省略 `.json`。脚本读取最新完整分片，校验内容并恢复模型、优化器和训练状态。尚未完成的采样可能重做。收到的训练记录放在 `$batch/fixed/runs/<作业名>/`，验收同时核对步数、验证采样数与是否缺测
+
+##### 训练节点直接启动
+
+训练需要可恢复的原生 DCP 权重、训练环境的 Docker 客户端、可访问 ROCK 的私有 Unix socket（`TT_ROCK_DOCKER_HOST`）和充足的沙箱并发。改题组还需在隔离环境配置 Codex 与本地凭据，27B 组另用独立显卡运行 `python -B -m scripts.paper.author "$AUTHOR_DIR"`，通过本地转发将 `EVOLVE_QWEN_AUTHOR_URL` 指向 `http://127.0.0.1:8037/v1`。确认依赖后，在训练节点执行 `python -B -m scripts.paper.run "$batch" "$arm" --model "$SOLVER_DIR" --checkpoints "$CKPT_DIR"`。该命令是训练节点入口，不会自动申请星云资源
+
+##### 附录 F
+
+[盲审和统计](../scripts/paper/inband.py) 复用作者的匿名任务包，给 Codex 单独的只读目录，只呈现原始任务、修改后的任务、差异和改题方向。评审看不到改题模型或通过率。附录 F 按顺序判定测试错误、答案泄漏和要求不公平，只有改难任务还会检查是否只收紧判分、是否过于简单。发布时的通用审查独立于这项离线评测
+
+不同改题方法共用冻结的训练起点和同一 9B 评测 checkpoint。未生成修改的起点留在分母里。改题后 12 次中通过 1 至 11 次且盲审为 `EFFECTIVE` 才计入分子。缺轨迹、缺判分或缺盲审证据时先补齐，不能把测量失败当作得分 0
+
+##### 早期简化实验
+
+下列脚本为小规模接口对照，使用单文件 Python 提交。两步 DPPO 和两轮改题的结果只适用于各自批次，不计入 Figure 7d
 
 | 实验 | 入口 | 仓库内的本地输出 |
 | --- | --- | --- |
@@ -63,9 +135,9 @@ test -f .env || cp .env.example .env
 | ART_ROCM_IMAGE、ART_ROCM_MIRROR | 可访问的 MI308X PyTorch ROCm 镜像，已验证环境为 Python 3.13、PyTorch 2.13、ROCm 10。可选的无凭据 Python 镜像地址 |
 | ART_OSS_BUCKET、ART_OUTPUT_KEY | 桶名及可读写输出前缀。桶内前缀不带协议或桶名。控制端使用 ossutil 默认配置签名 |
 | ART_MODEL_KEY、ART_AUTHOR_MODEL_KEY、ART_SMALL_MODEL_KEY | Qwen3.5-9B、Qwen3.8-27B、Qwen3-4B-Instruct-2507 的 Hugging Face 权重前缀。基础训练只需要 9B，双卡改题还需要 27B，四卡对照需要三者 |
-| ART_API_BASE、ART_KEY_FILE、ART_REWRITER_MODEL、ART_EFFORT | 改题对照和独立验题使用的 Responses API 地址、私有密钥文件、模型和推理强度。原题批次无需 API |
+| ART_API_BASE、OPENAI_API_KEY、ART_REWRITER_MODEL、ART_EFFORT | 改题对照和独立验题使用的 Responses API 地址、密钥、模型和推理强度。也可用 ART_KEY_FILE 指定独立密钥文件，优先于内联密钥。原题批次无需 API |
 
-ROCK 需要 Docker CLI。已有私有隧道可导出 `TT_ROCK_DOCKER_HOST=unix:///path/to/docker.sock`。否则安装 rockcli 和 OpenSSH，按 [rock_host.py](rock_host.py) 配置环境变量 ROCK_API_KEY 或 ART_ROCK_KEY_FILE，并在相邻的 Harbor-RSI 仓库准备 `config/exps/rock-harbor-v2.json` 与 `scripts/rock/ssh_transport.py`。自动创建的主机由控制端回收，已有隧道归调用者管理
+ROCK 需要 Docker CLI。已有私有隧道可导出 `TT_ROCK_DOCKER_HOST=unix:///path/to/docker.sock`。否则安装 rockcli 和 OpenSSH，按 [rock_host.py](rock_host.py) 在本地 `.env` 设置 ART_ROCK_API_KEY，或配置环境变量 ROCK_API_KEY 或 ART_ROCK_KEY_FILE，并在相邻的 Harbor-RSI 仓库准备 `config/exps/rock-harbor-v2.json` 与 `scripts/rock/ssh_transport.py`。自动创建的主机由控制端回收，已有隧道归调用者管理
 
 ```bash
 export ART_DATA=data

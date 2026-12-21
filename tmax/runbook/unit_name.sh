@@ -8,7 +8,7 @@
 # plus 8 hex digits of its resolved path, so roots sharing a basename never collide.
 art_rl_unit_suffix() {
     local root
-    root=$(realpath -m "$1")
+    root=$(realpath -m "$1" 2>/dev/null || (cd "$1" && pwd -P)) || return 1
     printf '%s-%s' "$(basename "$root")" "$(printf '%s' "$root" | sha256sum | cut -c1-8)"
 }
 
@@ -41,4 +41,22 @@ art_rl_rewriter_needs_synth() {
     else
         [ -z "${EVOLVE_CODEX_ACCOUNT_HOME:-}" ]
     fi
+}
+
+# Validate the selected provider before allocating a trainer or launching evolution.
+art_rl_require_sandbox() {
+    case "${TT_SANDBOX_BACKEND:-daytona}" in
+        rock)
+            if [ "${DRY_RUN:-0}" != 1 ] && [ "${MODE:-}" != --dry-run ]; then
+                [[ "${TT_ROCK_DOCKER_HOST:-}" == unix:///* ]] &&
+                    docker -H "$TT_ROCK_DOCKER_HOST" version --format '{{.Server.Version}}' >/dev/null ||
+                    { echo "ROCK requires a reachable private Docker socket" >&2; return 2; }
+            fi ;;
+        daytona)
+            if [ -z "${DAYTONA_API_KEY:-}" ] && [ -f "$HOME/.config/daytona/env" ]; then
+                . "$HOME/.config/daytona/env"
+            fi
+            : "${DAYTONA_API_KEY:?set DAYTONA_API_KEY or configure ~/.config/daytona/env}" ;;
+        *) echo "Unknown sandbox backend" >&2; return 2 ;;
+    esac
 }

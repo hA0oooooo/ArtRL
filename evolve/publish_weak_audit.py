@@ -90,6 +90,8 @@ def mode_for(how: str, job: str) -> str:
 
 
 def model() -> str:
+    if os.getenv("EVOLVE_AUDIT_AGENT") == "codex":
+        return os.environ["SYNTH_MODEL"]
     return os.environ.get("EVOLVE_PUBLISH_WEAK_AUDIT_MODEL", "claude-opus-5-5")
 
 
@@ -148,12 +150,19 @@ def audit(task_dir: Path, *, runner=None, keep: Path | None = None) -> dict:
     the whole answer (or the raw reply when it does not parse) is also written there; the return is the same."""
     started = time.monotonic()
     rubric = task_dir.parent / "INSTRUCTIONS.md"
-    argv = ba._audit_argv(model(), rubric)
     prompt = ba._audit_prompt("audit", "V1")
     stdout = None
     try:
         with tempfile.TemporaryDirectory(prefix="publish-weak-audit-") as home:
-            stdout = (runner or _run)(argv, prompt, task_dir, _env(Path(home)), ba.AUDIT_TIMEOUT_SEC)
+            if os.getenv("EVOLVE_AUDIT_AGENT") == "codex":
+                import evolve_codex as ec
+                argv = ec._codex_cmd(task_dir, model(), local=False, read_only=True)
+                env = {"PATH": os.environ["PATH"], "HOME": home, "CODEX_HOME": home,
+                       "OPENAI_API_KEY": ec.llm._api_key()}
+                prompt = rubric.read_text() + "\n\n" + prompt
+            else:
+                argv, env = ba._audit_argv(model(), rubric), _env(Path(home))
+            stdout = (runner or _run)(argv, prompt, task_dir, env, ba.AUDIT_TIMEOUT_SEC)
         payload, envelope = ba._audit_json_reply(stdout)
         _keep(keep, {"verdict": payload, "model": model(), "cost_usd": envelope.get("total_cost_usd")})
         if not ba._valid_verdict(payload):
@@ -176,7 +185,7 @@ def audit(task_dir: Path, *, runner=None, keep: Path | None = None) -> dict:
 def _run(argv: list[str], prompt: str, cwd: Path, env: dict[str, str], timeout: int) -> str:
     proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, cwd=cwd, env=env, timeout=timeout, check=False)
     if proc.returncode:
-        raise RuntimeError(f"claude exited {proc.returncode}: {(proc.stdout or proc.stderr or '').strip()[-200:]}")
+        raise RuntimeError(f"{Path(argv[0]).name} exited {proc.returncode}")
     return proc.stdout
 
 

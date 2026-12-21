@@ -68,6 +68,19 @@ class Channel:
             self.client.delete_object(oss.DeleteObjectRequest(**self.spec(name)))
 
 
+def configure_pip(cfg, work):
+    mirror = cfg.get("ART_ROCM_MIRROR", "").rstrip("/")
+    url = urlsplit(mirror)
+    if mirror and (
+        url.username or url.password or url.query or url.fragment or url.scheme not in ("http", "https")
+    ):
+        raise ValueError("expected a Python mirror without credentials")
+    if mirror:
+        (work / "pip.conf").write_text(
+            f"[global]\nindex-url = {mirror}/simple/\ntrusted-host = {url.hostname}\n"
+        )
+
+
 def package(cfg, channel, work, fixed, cards=2, panel=False, training=None):
     for src in ("amd.py", "inputs.py"):
         shutil.copyfile(ROOT / "nebula" / src, work / src)
@@ -119,16 +132,7 @@ def package(cfg, channel, work, fixed, cards=2, panel=False, training=None):
     (work / "cluster.json").write_text(
         json.dumps({"worker": {"gpu": cards * 100, "cpu": cpu * 100, "memory": memory}})
     )
-    mirror = cfg.get("ART_ROCM_MIRROR", "").rstrip("/")
-    url = urlsplit(mirror)
-    if mirror and (
-        url.username or url.password or url.query or url.fragment or url.scheme not in ("http", "https")
-    ):
-        raise ValueError("expected a Python mirror without credentials")
-    if mirror:
-        (work / "pip.conf").write_text(
-            f"[global]\nindex-url = {mirror}/simple/\ntrusted-host = {url.hostname}\n"
-        )
+    configure_pip(cfg, work)
     if training:
         setup = "NODE=$RANK; HOST=$MASTER_ADDR; PORT=$MASTER_PORT; NODES=$WORLD_SIZE"
         mode = '--nnodes="$NODES" --node-rank="$NODE" --master-addr="$HOST" --master-port="$PORT"'
@@ -168,32 +172,36 @@ def launch(queue, run, fixed=False, panel=False, training=None):
         cpu, memory = package(cfg, channel, work, fixed, cards, panel, training)
         channel.put({"id": 0})
         channel.put({"id": -1}, "response")
-        cmd = [
-            "nebula-cli",
-            "-j",
-            project,
-            "run",
-            "mdl",
-            "--queue=" + queue,
-            f"--worker_count={nodes}",
-            f"--worker_gpu={cards}",
-            f"--worker_cpu={cpu}",
-            f"--worker_memory={memory}",
-            "--algo_name=pytorch2100",
-            "--docker_image=" + image,
-            "--custom_docker_image=" + image,
-            "--entry=timeout 6000 bash start.sh",
-            "--job_name=artrl-amd-" + run,
-            "--file.cluster_file=cluster.json",
-            "--is_need_scheduler=true",
-            "--ai_scheduler_version=release",
-            "--max_failover_times=0",
-        ]
-        r = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=300)
-        match = re.search(r"Instance started:\s*([a-f0-9]{32})", r.stdout + r.stderr)
-        if not match:
-            raise RuntimeError(f"submission unconfirmed; check artrl-amd-{run} before retrying")
-        return match[1]
+        return submit_package(work, run, project, queue, image, cards, nodes, cpu, memory)
+
+
+def submit_package(work, run, project, queue, image, cards, nodes, cpu, memory, *, timeout=6000):
+    cmd = [
+        "nebula-cli",
+        "-j",
+        project,
+        "run",
+        "mdl",
+        "--queue=" + queue,
+        f"--worker_count={nodes}",
+        f"--worker_gpu={cards}",
+        f"--worker_cpu={cpu}",
+        f"--worker_memory={memory}",
+        "--algo_name=pytorch2100",
+        "--docker_image=" + image,
+        "--custom_docker_image=" + image,
+        f"--entry=timeout {timeout} bash start.sh",
+        "--job_name=artrl-amd-" + run,
+        "--file.cluster_file=cluster.json",
+        "--is_need_scheduler=true",
+        "--ai_scheduler_version=release",
+        "--max_failover_times=0",
+    ]
+    r = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=300)
+    match = re.search(r"Instance started:\s*([a-f0-9]{32})", r.stdout + r.stderr)
+    if not match:
+        raise RuntimeError(f"submission unconfirmed; check artrl-amd-{run} before retrying")
+    return match[1]
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import time
 
-from check import settings
+from check import ROOT, settings
 from scripts.inband_eval.prepare import solve_prompt, source
 from launch import Channel
 
@@ -181,7 +181,8 @@ def api_response(messages):
     os.environ.update(
         SYNTH_MODEL=cfg["ART_REWRITER_MODEL"],
         SYNTH_API_BASE=cfg["ART_API_BASE"],
-        SYNTH_KEY_FILE=cfg["ART_KEY_FILE"],
+        SYNTH_KEY_FILE=cfg.get("ART_KEY_FILE", ""),
+        SYNTH_ENV_FILE=str(ROOT / ".env"),
         SYNTH_EFFORT=cfg["ART_EFFORT"],
         SYNTH_WIRE_API="responses",
     )
